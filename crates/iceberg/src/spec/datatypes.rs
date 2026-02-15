@@ -274,6 +274,46 @@ impl PrimitiveType {
     }
 }
 
+/// Returns `true` if promoting from `source` to `target` is a valid widening
+/// per the Iceberg spec.
+///
+/// Valid promotions:
+/// - `int` → `long`
+/// - `float` → `double`
+/// - `decimal(p1, s)` → `decimal(p2, s)` where `p2 >= p1` (scale must match)
+pub fn is_type_promotion_allowed(source: &PrimitiveType, target: &PrimitiveType) -> bool {
+    if source == target {
+        return true;
+    }
+    matches!(
+        (source, target),
+        (PrimitiveType::Int, PrimitiveType::Long)
+            | (PrimitiveType::Float, PrimitiveType::Double)
+            | (
+                PrimitiveType::Decimal {
+                    precision: _,
+                    scale: _
+                },
+                PrimitiveType::Decimal {
+                    precision: _,
+                    scale: _
+                }
+            )
+    ) && match (source, target) {
+        (
+            PrimitiveType::Decimal {
+                precision: p1,
+                scale: s1,
+            },
+            PrimitiveType::Decimal {
+                precision: p2,
+                scale: s2,
+            },
+        ) => p2 >= p1 && s1 == s2,
+        _ => true,
+    }
+}
+
 impl Serialize for Type {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where S: Serializer {
