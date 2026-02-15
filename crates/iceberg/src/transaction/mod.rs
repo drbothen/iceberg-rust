@@ -54,6 +54,7 @@ mod action;
 
 pub use action::*;
 mod append;
+mod expire_snapshots;
 mod rewrite;
 mod snapshot;
 mod sort_order;
@@ -71,6 +72,8 @@ use crate::error::Result;
 use crate::spec::TableProperties;
 use crate::table::Table;
 use crate::transaction::action::BoxedTransactionAction;
+pub use expire_snapshots::{ExpireSnapshotsAction, UnreferencedFiles, find_unreferenced_files};
+
 use crate::transaction::append::FastAppendAction;
 use crate::transaction::rewrite::RewriteFilesAction;
 use crate::transaction::sort_order::ReplaceSortOrderAction;
@@ -149,6 +152,14 @@ impl Transaction {
     /// without changing table data. The snapshot operation is `Replace`.
     pub fn rewrite_files(&self) -> RewriteFilesAction {
         RewriteFilesAction::new()
+    }
+
+    /// Creates an expire snapshots action for removing old snapshots from metadata.
+    ///
+    /// Removes snapshots from table metadata but does NOT delete physical files.
+    /// Use `find_unreferenced_files()` after committing to identify files for deletion.
+    pub fn expire_snapshots(&self) -> ExpireSnapshotsAction {
+        ExpireSnapshotsAction::new()
     }
 
     /// Creates replace sort order action.
