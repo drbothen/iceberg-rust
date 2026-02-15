@@ -21,8 +21,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::spec::{
-    ListType, Literal, MapType, NestedField, NestedFieldRef, Schema, StructType, Type,
-    is_type_promotion_allowed,
+    ListType, Literal, MapType, NestedField, NestedFieldRef, PrimitiveType, Schema, StructType,
+    Type, is_type_promotion_allowed,
 };
 use crate::table::Table;
 use crate::transaction::action::{ActionCommit, TransactionAction};
@@ -120,6 +120,7 @@ pub struct UpdateSchemaAction {
     type_updates: Vec<PendingTypeUpdate>,
     nullability_changes: Vec<PendingNullabilityChange>,
     moves: Vec<PendingMove>,
+    identifier_field_names: Option<Vec<String>>,
     auto_assign_ids: bool,
     case_sensitive: bool,
     allow_incompatible_changes: bool,
@@ -136,6 +137,7 @@ impl UpdateSchemaAction {
             type_updates: Vec::new(),
             nullability_changes: Vec::new(),
             moves: Vec::new(),
+            identifier_field_names: None,
             auto_assign_ids: true,
             case_sensitive: true,
             allow_incompatible_changes: false,
@@ -413,6 +415,21 @@ impl UpdateSchemaAction {
             name: name.to_string(),
             position: MovePosition::After(after_name.to_string()),
         });
+        self
+    }
+
+    // --- Identifier fields ---
+
+    /// Set the identifier fields for the new schema by name.
+    ///
+    /// Names are resolved against the final schema state (after all additions,
+    /// deletions, renames, type promotions, nullability changes, and moves have
+    /// been applied). This replaces any existing identifier field configuration.
+    ///
+    /// Each named field must be a required, primitive type (not float or double),
+    /// and all ancestor structs must also be required.
+    pub fn set_identifier_fields(mut self, names: Vec<String>) -> Self {
+        self.identifier_field_names = Some(names);
         self
     }
 
@@ -1260,10 +1277,72 @@ impl TransactionAction for UpdateSchemaAction {
             apply_moves_recursive(&mut new_fields, &moves_by_parent, TABLE_ROOT_ID);
         }
 
+        // --- 9a. Resolve identifier field names (if set_identifier_fields was called) ---
+        //
+        // Names are resolved against the rebuilt + moved fields, which reflect all
+        // pending modifications (additions, deletions, renames, type promotions,
+        // nullability changes, and moves). This matches the Java SchemaUpdate behavior
+        // of resolving identifier names against the final schema state.
+        let identifier_field_ids: Vec<i32> = if let Some(ref names) = self.identifier_field_names {
+            // Build a temporary schema (without identifier fields) from the rebuilt
+            // fields so we can use its name resolution (handles dotted paths, etc.).
+            let temp_schema = Schema::builder().with_fields(new_fields.clone()).build()?;
+
+            let mut ids = Vec::with_capacity(names.len());
+            for name in names {
+                let field = if self.case_sensitive {
+                    temp_schema.field_by_name(name)
+                } else {
+                    temp_schema.field_by_name_case_insensitive(name)
+                };
+                let field = field.ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::PreconditionFailed,
+                        format!("Cannot set identifier field: column '{name}' not found"),
+                    )
+                })?;
+
+                // Must be required.
+                if !field.required {
+                    return Err(Error::new(
+                        ErrorKind::PreconditionFailed,
+                        format!("Cannot set identifier field '{name}': field is optional"),
+                    ));
+                }
+
+                // Must be a primitive type (not float or double).
+                match field.field_type.as_ref() {
+                    Type::Primitive(p) => {
+                        if matches!(p, PrimitiveType::Float | PrimitiveType::Double) {
+                            return Err(Error::new(
+                                ErrorKind::PreconditionFailed,
+                                format!(
+                                    "Cannot set identifier field '{name}': float and double types are not allowed"
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!(
+                                "Cannot set identifier field '{name}': must be a primitive type"
+                            ),
+                        ));
+                    }
+                }
+
+                ids.push(field.id);
+            }
+            ids
+        } else {
+            base_schema.identifier_field_ids().collect()
+        };
+
         // --- 10. Build the new schema ---
         let schema = Schema::builder()
             .with_fields(new_fields)
-            .with_identifier_field_ids(base_schema.identifier_field_ids())
+            .with_identifier_field_ids(identifier_field_ids)
             .build()?;
 
         let updates = vec![
@@ -2678,5 +2757,188 @@ mod tests {
         };
 
         assert_eq!(root_field_names(new_schema), vec!["w", "x", "y", "z"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Set identifier field tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_set_identifier_fields() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Original identifiers are [1, 2] (x, y). Change to [x, z].
+        let action = tx
+            .update_schema()
+            .set_identifier_fields(vec!["x".to_string(), "z".to_string()]);
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let ids: Vec<i32> = new_schema.identifier_field_ids().collect();
+        assert!(ids.contains(&1), "x (id=1) should be identifier");
+        assert!(ids.contains(&3), "z (id=3) should be identifier");
+        assert!(!ids.contains(&2), "y (id=2) should NOT be identifier");
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_set_identifier_fields_optional_fails() {
+        let table = make_v2_table_for_type_tests();
+        let tx = Transaction::new(&table);
+
+        // "name" (id=4) is optional — cannot be an identifier field.
+        let action = tx
+            .update_schema()
+            .set_identifier_fields(vec!["id".to_string(), "name".to_string()]);
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject optional field as identifier"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(
+            err.message().contains("optional"),
+            "error should mention optional, got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_identifier_fields_float_fails() {
+        let table = make_v2_table_for_type_tests();
+        let tx = Transaction::new(&table);
+
+        // "score" (id=2) is a float — make it required first, then try to set as identifier.
+        let action = tx
+            .update_schema()
+            .allow_incompatible_changes()
+            .require_column("score")
+            .set_identifier_fields(vec!["id".to_string(), "score".to_string()]);
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject float field as identifier"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(
+            err.message().contains("float and double"),
+            "error should mention float/double, got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_identifier_fields_after_rename() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Rename "z" to "zz", then set identifiers using the new name.
+        let action = tx
+            .update_schema()
+            .rename_column("z", "zz")
+            .set_identifier_fields(vec!["x".to_string(), "zz".to_string()]);
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let ids: Vec<i32> = new_schema.identifier_field_ids().collect();
+        assert!(ids.contains(&1), "x (id=1) should be identifier");
+        assert!(
+            ids.contains(&3),
+            "zz (id=3, renamed from z) should be identifier"
+        );
+        assert_eq!(ids.len(), 2);
+
+        // Verify the field was indeed renamed.
+        assert!(new_schema.field_by_name("zz").is_some());
+        assert!(new_schema.field_by_name("z").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_set_identifier_fields_nonexistent_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx
+            .update_schema()
+            .set_identifier_fields(vec!["x".to_string(), "nonexistent".to_string()]);
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject nonexistent column as identifier"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(
+            err.message().contains("not found"),
+            "error should mention not found, got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_identifier_fields_struct_type_fails() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // "person" is an optional struct — fails on "optional" first.
+        // Make it required, then the "must be primitive" check triggers.
+        let action = tx
+            .update_schema()
+            .allow_incompatible_changes()
+            .require_column("person")
+            .set_identifier_fields(vec!["x".to_string(), "person".to_string()]);
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject struct field as identifier"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(
+            err.message().contains("primitive type"),
+            "error should mention primitive type, got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_identifier_fields_with_require_column() {
+        let table = make_v2_table_for_type_tests();
+        let tx = Transaction::new(&table);
+
+        // "name" (id=4) is optional. Make it required, then set as identifier.
+        let action = tx
+            .update_schema()
+            .allow_incompatible_changes()
+            .require_column("name")
+            .set_identifier_fields(vec!["id".to_string(), "name".to_string()]);
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let ids: Vec<i32> = new_schema.identifier_field_ids().collect();
+        assert!(ids.contains(&1), "id (id=1) should be identifier");
+        assert!(ids.contains(&4), "name (id=4) should be identifier");
+        assert_eq!(ids.len(), 2);
+
+        // Verify name is now required.
+        let name_field = new_schema.field_by_name("name").unwrap();
+        assert!(name_field.required);
     }
 }
