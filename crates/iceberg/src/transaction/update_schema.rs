@@ -22,6 +22,7 @@ use async_trait::async_trait;
 
 use crate::spec::{
     ListType, Literal, MapType, NestedField, NestedFieldRef, Schema, StructType, Type,
+    is_type_promotion_allowed,
 };
 use crate::table::Table;
 use crate::transaction::action::{ActionCommit, TransactionAction};
@@ -51,6 +52,18 @@ struct PendingDocUpdate {
     new_doc: Option<String>,
 }
 
+/// A pending type update (type widening).
+struct PendingTypeUpdate {
+    name: String,
+    new_type: Type,
+}
+
+/// A pending nullability change.
+struct PendingNullabilityChange {
+    name: String,
+    make_optional: bool,
+}
+
 /// Schema evolution API modeled after the Java `SchemaUpdate` implementation.
 ///
 /// This action accumulates schema modifications (column additions and deletions)
@@ -75,8 +88,11 @@ pub struct UpdateSchemaAction {
     deletes: Vec<String>,
     renames: Vec<PendingRename>,
     doc_updates: Vec<PendingDocUpdate>,
+    type_updates: Vec<PendingTypeUpdate>,
+    nullability_changes: Vec<PendingNullabilityChange>,
     auto_assign_ids: bool,
     case_sensitive: bool,
+    allow_incompatible_changes: bool,
 }
 
 impl UpdateSchemaAction {
@@ -87,8 +103,11 @@ impl UpdateSchemaAction {
             deletes: Vec::new(),
             renames: Vec::new(),
             doc_updates: Vec::new(),
+            type_updates: Vec::new(),
+            nullability_changes: Vec::new(),
             auto_assign_ids: true,
             case_sensitive: true,
+            allow_incompatible_changes: false,
         }
     }
 
@@ -292,6 +311,48 @@ impl UpdateSchemaAction {
     /// Set whether name resolution is case-sensitive (default: `true`).
     pub fn case_sensitive(mut self, case_sensitive: bool) -> Self {
         self.case_sensitive = case_sensitive;
+        self
+    }
+
+    // --- Type promotion and nullability ---
+
+    /// Update a column's type. Only valid widenings (e.g. `int` → `long`,
+    /// `float` → `double`, `decimal(p1,s)` → `decimal(p2,s)` where `p2 >= p1`)
+    /// are allowed unless [`allow_incompatible_changes`](Self::allow_incompatible_changes)
+    /// is set.
+    pub fn update_column(mut self, name: impl ToString, new_type: Type) -> Self {
+        self.type_updates.push(PendingTypeUpdate {
+            name: name.to_string(),
+            new_type,
+        });
+        self
+    }
+
+    /// Make a column optional (required → optional). No-op if already optional.
+    ///
+    /// Identifier fields cannot be made optional.
+    pub fn make_column_optional(mut self, name: impl ToString) -> Self {
+        self.nullability_changes.push(PendingNullabilityChange {
+            name: name.to_string(),
+            make_optional: true,
+        });
+        self
+    }
+
+    /// Make a column required (optional → required). This is an incompatible
+    /// change and requires [`allow_incompatible_changes`](Self::allow_incompatible_changes).
+    /// No-op if already required.
+    pub fn require_column(mut self, name: impl ToString) -> Self {
+        self.nullability_changes.push(PendingNullabilityChange {
+            name: name.to_string(),
+            make_optional: false,
+        });
+        self
+    }
+
+    /// Allow incompatible schema changes (e.g. narrowing types, requiring optional columns).
+    pub fn allow_incompatible_changes(mut self) -> Self {
+        self.allow_incompatible_changes = true;
         self
     }
 
@@ -792,13 +853,103 @@ impl TransactionAction for UpdateSchemaAction {
             doc_update_map.insert(field.id, pending.new_doc.clone());
         }
 
-        // --- 6. Rebuild the schema tree with all modifications ---
+        // --- 6. Validate type updates ---
+        let mut type_update_map: HashMap<i32, Type> = HashMap::new();
+        for pending in &self.type_updates {
+            let field = self.resolve_field(base_schema, &pending.name)?;
+
+            if delete_ids.contains(&field.id) {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    format!("Cannot update type of a deleted column: {}", pending.name),
+                ));
+            }
+
+            if !self.allow_incompatible_changes {
+                match (field.field_type.as_ref(), &pending.new_type) {
+                    (Type::Primitive(source), Type::Primitive(target)) => {
+                        if !is_type_promotion_allowed(source, target) {
+                            return Err(Error::new(
+                                ErrorKind::PreconditionFailed,
+                                format!(
+                                    "Cannot change type of '{}' from {source} to {target}: not a valid type promotion",
+                                    pending.name
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!(
+                                "Cannot change type of '{}': type updates only apply to primitive types",
+                                pending.name
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            type_update_map.insert(field.id, pending.new_type.clone());
+        }
+
+        // --- 6a. Validate nullability changes ---
+        let mut nullability_map: HashMap<i32, bool> = HashMap::new();
+        for pending in &self.nullability_changes {
+            let field = self.resolve_field(base_schema, &pending.name)?;
+
+            if delete_ids.contains(&field.id) {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    format!(
+                        "Cannot change nullability of a deleted column: {}",
+                        pending.name
+                    ),
+                ));
+            }
+
+            if pending.make_optional {
+                // make_column_optional: required → optional
+                if !field.required {
+                    // Already optional — no-op.
+                    continue;
+                }
+                // Cannot make an identifier field optional.
+                if base_schema.identifier_field_ids().any(|id| id == field.id) {
+                    return Err(Error::new(
+                        ErrorKind::PreconditionFailed,
+                        format!("Cannot make identifier field optional: {}", pending.name),
+                    ));
+                }
+                nullability_map.insert(field.id, false); // required = false
+            } else {
+                // require_column: optional → required
+                if field.required {
+                    // Already required — no-op.
+                    continue;
+                }
+                if !self.allow_incompatible_changes {
+                    return Err(Error::new(
+                        ErrorKind::PreconditionFailed,
+                        format!(
+                            "Cannot make column required without allow_incompatible_changes: {}",
+                            pending.name
+                        ),
+                    ));
+                }
+                nullability_map.insert(field.id, true); // required = true
+            }
+        }
+
+        // --- 7. Rebuild the schema tree with all modifications ---
         let mut mods = FieldModifications::new(additions_by_parent, delete_ids);
         mods.renames = rename_map;
         mods.doc_updates = doc_update_map;
+        mods.type_updates = type_update_map;
+        mods.nullability = nullability_map;
         let new_fields = rebuild_fields(base_schema.as_struct().fields(), &mods, TABLE_ROOT_ID);
 
-        // --- 7. Build the new schema ---
+        // --- 8. Build the new schema ---
         let schema = Schema::builder()
             .with_fields(new_fields)
             .with_identifier_field_ids(base_schema.identifier_field_ids())
@@ -905,6 +1056,64 @@ mod tests {
                             },
                             "value-required": true
                         }}
+                    ]
+                }
+            ],
+            "default-spec-id": 0,
+            "partition-specs": [
+                {"spec-id": 0, "fields": []}
+            ],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [
+                {"order-id": 0, "fields": []}
+            ],
+            "properties": {},
+            "current-snapshot-id": -1,
+            "snapshots": []
+        }"#;
+
+        let reader = BufReader::new(json.as_bytes());
+        let metadata = serde_json::from_reader::<_, TableMetadata>(reader).unwrap();
+
+        Table::builder()
+            .metadata(metadata)
+            .metadata_location("s3://bucket/test/location/metadata/v1.json".to_string())
+            .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+            .file_io(crate::io::FileIOBuilder::new("memory").build().unwrap())
+            .build()
+            .unwrap()
+    }
+
+    /// Build a V2 test table with float and decimal columns for type promotion tests:
+    ///
+    ///   last_column_id: 5
+    ///   current schema (id=0):
+    ///     id(1, req, long)      -- identifier
+    ///     score(2, opt, float)
+    ///     amount(3, opt, decimal(10,2))
+    ///     name(4, opt, string)
+    ///     active(5, req, boolean)
+    fn make_v2_table_for_type_tests() -> Table {
+        let json = r#"{
+            "format-version": 2,
+            "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c3",
+            "location": "s3://bucket/test/location",
+            "last-sequence-number": 0,
+            "last-updated-ms": 1602638573590,
+            "last-column-id": 5,
+            "current-schema-id": 0,
+            "schemas": [
+                {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "identifier-field-ids": [1],
+                    "fields": [
+                        {"id": 1, "name": "id", "required": true, "type": "long"},
+                        {"id": 2, "name": "score", "required": false, "type": "float"},
+                        {"id": 3, "name": "amount", "required": false, "type": "decimal(10, 2)"},
+                        {"id": 4, "name": "name", "required": false, "type": "string"},
+                        {"id": 5, "name": "active", "required": true, "type": "boolean"}
                     ]
                 }
             ],
@@ -1695,5 +1904,262 @@ mod tests {
         assert!(new_schema.field_by_name("z").is_none());
         let zz = new_schema.field_by_id(3).expect("field 3 should exist");
         assert_eq!(zz.name, "zz");
+    }
+
+    // -----------------------------------------------------------------------
+    // Type promotion tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_update_column_int_to_long() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // person.age is int (field 6)
+        let action = tx
+            .update_schema()
+            .update_column("person.age", Type::Primitive(PrimitiveType::Long));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let age = new_schema.field_by_id(6).expect("field 6 should exist");
+        assert_eq!(*age.field_type, Type::Primitive(PrimitiveType::Long));
+    }
+
+    #[tokio::test]
+    async fn test_update_column_float_to_double() {
+        let table = make_v2_table_for_type_tests();
+        let tx = Transaction::new(&table);
+
+        let action = tx
+            .update_schema()
+            .update_column("score", Type::Primitive(PrimitiveType::Double));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let score = new_schema
+            .field_by_name("score")
+            .expect("score should exist");
+        assert_eq!(*score.field_type, Type::Primitive(PrimitiveType::Double));
+    }
+
+    #[tokio::test]
+    async fn test_update_column_decimal_widen_precision() {
+        let table = make_v2_table_for_type_tests();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().update_column(
+            "amount",
+            Type::Primitive(PrimitiveType::Decimal {
+                precision: 20,
+                scale: 2,
+            }),
+        );
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let amount = new_schema
+            .field_by_name("amount")
+            .expect("amount should exist");
+        assert_eq!(
+            *amount.field_type,
+            Type::Primitive(PrimitiveType::Decimal {
+                precision: 20,
+                scale: 2
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_column_decimal_change_scale_fails() {
+        let table = make_v2_table_for_type_tests();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().update_column(
+            "amount",
+            Type::Primitive(PrimitiveType::Decimal {
+                precision: 10,
+                scale: 4,
+            }),
+        );
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject scale change"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("not a valid type promotion"));
+    }
+
+    #[tokio::test]
+    async fn test_update_column_invalid_promotion_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // x is Long, cannot narrow to Int.
+        let action = tx
+            .update_schema()
+            .update_column("x", Type::Primitive(PrimitiveType::Int));
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject invalid promotion"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("not a valid type promotion"));
+    }
+
+    #[tokio::test]
+    async fn test_update_column_incompatible_with_flag() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // x is Long, narrowing to Int should work with allow_incompatible_changes.
+        let action = tx
+            .update_schema()
+            .allow_incompatible_changes()
+            .update_column("x", Type::Primitive(PrimitiveType::Int));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let x = new_schema.field_by_name("x").expect("x should exist");
+        assert_eq!(*x.field_type, Type::Primitive(PrimitiveType::Int));
+    }
+
+    #[tokio::test]
+    async fn test_update_nested_column_type() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // person.age is Int, promote to Long.
+        let action = tx
+            .update_schema()
+            .update_column("person.age", Type::Primitive(PrimitiveType::Long));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let age = new_schema.field_by_id(6).expect("person.age should exist");
+        assert_eq!(*age.field_type, Type::Primitive(PrimitiveType::Long));
+    }
+
+    // -----------------------------------------------------------------------
+    // Nullability tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_make_column_optional() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // z is required and not an identifier field.
+        let action = tx.update_schema().make_column_optional("z");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let z = new_schema.field_by_name("z").expect("z should exist");
+        assert!(!z.required);
+    }
+
+    #[tokio::test]
+    async fn test_make_column_optional_already_optional() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // person.name (field 5) is already optional. Should be no-op.
+        let action = tx.update_schema().make_column_optional("person.name");
+
+        // Should succeed without errors (no-op).
+        Arc::new(action).commit(&table).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_make_identifier_column_optional_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // x is an identifier field (id=1).
+        let action = tx.update_schema().make_column_optional("x");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject making identifier column optional"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("identifier field"));
+    }
+
+    #[tokio::test]
+    async fn test_require_column() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // person.name (field 5) is optional.
+        let action = tx
+            .update_schema()
+            .allow_incompatible_changes()
+            .require_column("person.name");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let name = new_schema.field_by_id(5).expect("field 5 should exist");
+        assert!(name.required);
+    }
+
+    #[tokio::test]
+    async fn test_require_column_without_flag_fails() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // person.name is optional, requiring without the flag should fail.
+        let action = tx.update_schema().require_column("person.name");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject requiring column without flag"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("allow_incompatible_changes"));
     }
 }
