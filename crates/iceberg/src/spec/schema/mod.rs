@@ -26,7 +26,7 @@ mod visitor;
 pub use self::visitor::*;
 pub(super) mod _serde;
 mod id_reassigner;
-mod index;
+pub(crate) mod index;
 mod prune_columns;
 use bimap::BiHashMap;
 use itertools::{Itertools, zip_eq};

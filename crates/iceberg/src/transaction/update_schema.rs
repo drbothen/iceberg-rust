@@ -39,6 +39,18 @@ struct PendingAdd {
     field: NestedFieldRef,
 }
 
+/// A pending column rename.
+struct PendingRename {
+    name: String,
+    new_name: String,
+}
+
+/// A pending documentation update.
+struct PendingDocUpdate {
+    name: String,
+    new_doc: Option<String>,
+}
+
 /// Schema evolution API modeled after the Java `SchemaUpdate` implementation.
 ///
 /// This action accumulates schema modifications (column additions and deletions)
@@ -61,7 +73,10 @@ struct PendingAdd {
 pub struct UpdateSchemaAction {
     additions: Vec<PendingAdd>,
     deletes: Vec<String>,
+    renames: Vec<PendingRename>,
+    doc_updates: Vec<PendingDocUpdate>,
     auto_assign_ids: bool,
+    case_sensitive: bool,
 }
 
 impl UpdateSchemaAction {
@@ -70,7 +85,10 @@ impl UpdateSchemaAction {
         Self {
             additions: Vec::new(),
             deletes: Vec::new(),
+            renames: Vec::new(),
+            doc_updates: Vec::new(),
             auto_assign_ids: true,
+            case_sensitive: true,
         }
     }
 
@@ -246,11 +264,57 @@ impl UpdateSchemaAction {
         self
     }
 
+    // --- Rename and doc update ---
+
+    /// Rename a column. The field ID is preserved; only the name changes.
+    ///
+    /// The `new_name` must not contain dots (`.`) and must be unique within
+    /// the column's parent struct.
+    pub fn rename_column(mut self, name: impl ToString, new_name: impl ToString) -> Self {
+        self.renames.push(PendingRename {
+            name: name.to_string(),
+            new_name: new_name.to_string(),
+        });
+        self
+    }
+
+    /// Update (or clear) the documentation string for a column.
+    ///
+    /// Pass `Some("doc")` to set documentation, or `None` to clear it.
+    pub fn update_column_doc(mut self, name: impl ToString, doc: Option<String>) -> Self {
+        self.doc_updates.push(PendingDocUpdate {
+            name: name.to_string(),
+            new_doc: doc,
+        });
+        self
+    }
+
+    /// Set whether name resolution is case-sensitive (default: `true`).
+    pub fn case_sensitive(mut self, case_sensitive: bool) -> Self {
+        self.case_sensitive = case_sensitive;
+        self
+    }
+
     // --- Internal helpers ---
 
     fn add_field_internal(mut self, parent: Option<String>, field: NestedFieldRef) -> Self {
         self.additions.push(PendingAdd { parent, field });
         self
+    }
+
+    /// Resolve a field name against the schema, respecting case sensitivity.
+    fn resolve_field<'a>(&self, schema: &'a Schema, name: &str) -> Result<&'a NestedFieldRef> {
+        let field = if self.case_sensitive {
+            schema.field_by_name(name)
+        } else {
+            schema.field_by_name_case_insensitive(name)
+        };
+        field.ok_or_else(|| {
+            Error::new(
+                ErrorKind::PreconditionFailed,
+                format!("Cannot find column: {name}"),
+            )
+        })
     }
 }
 
@@ -498,6 +562,20 @@ impl TransactionAction for UpdateSchemaAction {
             })
             .collect::<Result<HashSet<i32>>>()?;
 
+        // Pre-compute field IDs that will be renamed (their current name is freed).
+        let renamed_field_ids: HashSet<i32> = self
+            .renames
+            .iter()
+            .filter_map(|r| {
+                if self.case_sensitive {
+                    base_schema.field_by_name(&r.name)
+                } else {
+                    base_schema.field_by_name_case_insensitive(&r.name)
+                }
+                .map(|f| f.id)
+            })
+            .collect();
+
         // --- 2. Resolve parents, validate additions, assign IDs, and group by parent ID ---
         // We assign IDs inline (before grouping) to preserve the caller's insertion order,
         // since HashMap iteration order is non-deterministic.
@@ -529,8 +607,10 @@ impl TransactionAction for UpdateSchemaAction {
             let parent_id = match &pending.parent {
                 None => {
                     // Root-level: check name conflict against root-level fields.
+                    // A field being renamed away does not count as a conflict.
                     if let Some(existing) = base_schema.field_by_name(&pending.field.name)
                         && !delete_ids.contains(&existing.id)
+                        && !renamed_field_ids.contains(&existing.id)
                     {
                         return Err(Error::new(
                             ErrorKind::PreconditionFailed,
@@ -547,11 +627,11 @@ impl TransactionAction for UpdateSchemaAction {
                     let (parent_id, parent_struct) =
                         resolve_parent_target(base_schema, parent_path)?;
 
-                    if parent_struct
-                        .fields()
-                        .iter()
-                        .any(|f| f.name == pending.field.name && !delete_ids.contains(&f.id))
-                    {
+                    if parent_struct.fields().iter().any(|f| {
+                        f.name == pending.field.name
+                            && !delete_ids.contains(&f.id)
+                            && !renamed_field_ids.contains(&f.id)
+                    }) {
                         return Err(Error::new(
                             ErrorKind::PreconditionFailed,
                             format!(
@@ -636,11 +716,89 @@ impl TransactionAction for UpdateSchemaAction {
             }
         }
 
-        // --- 4. Rebuild the schema tree with additions and deletions ---
-        let mods = FieldModifications::new(additions_by_parent, delete_ids);
+        // --- 4. Validate renames ---
+        let mut rename_map: HashMap<i32, String> = HashMap::new();
+        for pending in &self.renames {
+            let field = self.resolve_field(base_schema, &pending.name)?;
+
+            if delete_ids.contains(&field.id) {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    format!("Cannot rename a deleted column: {}", pending.name),
+                ));
+            }
+
+            if pending.new_name.contains('.') {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    format!(
+                        "Cannot rename column to '{}': new name must not contain '.'",
+                        pending.new_name
+                    ),
+                ));
+            }
+
+            // Verify the new name is unique among siblings in the same parent struct.
+            let parent_map = crate::spec::schema::index::index_parents(base_schema.as_struct())?;
+            let parent_id = parent_map.get(&field.id).copied().unwrap_or(TABLE_ROOT_ID);
+
+            let siblings: &[NestedFieldRef] = if parent_id == TABLE_ROOT_ID {
+                base_schema.as_struct().fields()
+            } else {
+                // Find the parent struct's fields.
+                base_schema
+                    .field_by_id(parent_id)
+                    .and_then(|p| match p.field_type.as_ref() {
+                        Type::Struct(s) => Some(s.fields()),
+                        _ => None,
+                    })
+                    .unwrap_or(&[])
+            };
+
+            let name_conflict = siblings.iter().any(|sibling| {
+                sibling.id != field.id
+                    && !delete_ids.contains(&sibling.id)
+                    && (sibling.name == pending.new_name
+                        || rename_map
+                            .get(&sibling.id)
+                            .is_some_and(|n| n == &pending.new_name))
+            });
+
+            if name_conflict {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    format!(
+                        "Cannot rename '{}' to '{}': name already exists in parent",
+                        pending.name, pending.new_name
+                    ),
+                ));
+            }
+
+            rename_map.insert(field.id, pending.new_name.clone());
+        }
+
+        // --- 5. Validate doc updates ---
+        let mut doc_update_map: HashMap<i32, Option<String>> = HashMap::new();
+        for pending in &self.doc_updates {
+            let field = self.resolve_field(base_schema, &pending.name)?;
+
+            if delete_ids.contains(&field.id) {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    format!("Cannot update doc on a deleted column: {}", pending.name),
+                ));
+            }
+
+            doc_update_map.insert(field.id, pending.new_doc.clone());
+        }
+
+        // --- 6. Rebuild the schema tree with all modifications ---
+        let mut mods = FieldModifications::new(additions_by_parent, delete_ids);
+        mods.renames = rename_map;
+        mods.doc_updates = doc_update_map;
         let new_fields = rebuild_fields(base_schema.as_struct().fields(), &mods, TABLE_ROOT_ID);
 
-        // --- 5. Build the new schema ---
+        // --- 7. Build the new schema ---
         let schema = Schema::builder()
             .with_fields(new_fields)
             .with_identifier_field_ids(base_schema.identifier_field_ids())
@@ -1284,5 +1442,258 @@ mod tests {
             .field_by_name("address.city")
             .expect("address.city should exist");
         assert_eq!(city.id, 6);
+    }
+
+    // -----------------------------------------------------------------------
+    // Rename tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_rename_column() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().rename_column("z", "zz");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        // z should be renamed to zz, preserving field ID 3.
+        assert!(new_schema.field_by_name("z").is_none());
+        let zz = new_schema.field_by_id(3).expect("field 3 should exist");
+        assert_eq!(zz.name, "zz");
+    }
+
+    #[tokio::test]
+    async fn test_rename_nested_column() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().rename_column("person.name", "full_name");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        // person.name (id=5) should be renamed to full_name, keeping the same ID.
+        assert!(new_schema.field_by_name("person.name").is_none());
+        let renamed = new_schema.field_by_id(5).expect("field 5 should exist");
+        assert_eq!(renamed.name, "full_name");
+    }
+
+    #[tokio::test]
+    async fn test_rename_to_existing_name_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // "y" already exists as a sibling of "z".
+        let action = tx.update_schema().rename_column("z", "y");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject renaming to an existing name"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("already exists"));
+    }
+
+    #[tokio::test]
+    async fn test_rename_deleted_column_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx
+            .update_schema()
+            .delete_column("z")
+            .rename_column("z", "zz");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject renaming a deleted column"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("deleted"));
+    }
+
+    #[tokio::test]
+    async fn test_rename_nonexistent_column_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().rename_column("nonexistent", "new_name");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject renaming a nonexistent column"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("Cannot find column"));
+    }
+
+    #[tokio::test]
+    async fn test_rename_with_dot_in_new_name_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().rename_column("z", "a.b");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject rename with dot in new name"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("must not contain '.'"));
+    }
+
+    #[tokio::test]
+    async fn test_rename_and_add_old_name() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Rename "z" to "zz", then add a new "z".
+        let action = tx
+            .update_schema()
+            .rename_column("z", "zz")
+            .add_column("z", Type::Primitive(PrimitiveType::Boolean));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let zz = new_schema.field_by_id(3).expect("field 3 should exist");
+        assert_eq!(zz.name, "zz");
+
+        let new_z = new_schema.field_by_id(4).expect("field 4 should exist");
+        assert_eq!(new_z.name, "z");
+        assert_eq!(*new_z.field_type, Type::Primitive(PrimitiveType::Boolean));
+    }
+
+    // -----------------------------------------------------------------------
+    // Doc update tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_update_column_doc() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx
+            .update_schema()
+            .update_column_doc("z", Some("The Z column".to_string()));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let z = new_schema.field_by_name("z").expect("z should exist");
+        assert_eq!(z.doc.as_deref(), Some("The Z column"));
+    }
+
+    #[tokio::test]
+    async fn test_update_column_doc_nested() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        let action = tx
+            .update_schema()
+            .update_column_doc("person.name", Some("Full legal name".to_string()));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let name = new_schema
+            .field_by_name("person.name")
+            .expect("person.name should exist");
+        assert_eq!(name.doc.as_deref(), Some("Full legal name"));
+    }
+
+    #[tokio::test]
+    async fn test_update_doc_on_deleted_column_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx
+            .update_schema()
+            .delete_column("z")
+            .update_column_doc("z", Some("doc".to_string()));
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject doc update on a deleted column"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("deleted"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Case sensitivity tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_case_insensitive_resolve() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // "Z" (uppercase) should resolve to field "z" when case-insensitive.
+        let action = tx
+            .update_schema()
+            .case_sensitive(false)
+            .update_column_doc("Z", Some("case-insensitive doc".to_string()));
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let z = new_schema.field_by_name("z").expect("z should exist");
+        assert_eq!(z.doc.as_deref(), Some("case-insensitive doc"));
+    }
+
+    #[tokio::test]
+    async fn test_case_insensitive_rename() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx
+            .update_schema()
+            .case_sensitive(false)
+            .rename_column("Z", "zz");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert!(new_schema.field_by_name("z").is_none());
+        let zz = new_schema.field_by_id(3).expect("field 3 should exist");
+        assert_eq!(zz.name, "zz");
     }
 }
