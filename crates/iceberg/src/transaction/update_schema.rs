@@ -224,6 +224,16 @@ impl UpdateSchemaAction {
     /// Record a column deletion by name.
     ///
     /// At commit time, the column must exist in the current schema.
+    /// Dotted paths are supported for nested fields (e.g. `"person.name"`),
+    /// because `field_by_name` resolves dotted paths and the rebuild step
+    /// filters by field ID at all struct levels.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // Delete the nested "name" field inside the "person" struct:
+    /// tx.update_schema().delete_column("person.name");
+    /// ```
     pub fn delete_column(mut self, name: impl ToString) -> Self {
         self.deletes.push(name.to_string());
         self
@@ -535,6 +545,64 @@ impl TransactionAction for UpdateSchemaAction {
                 .entry(parent_id)
                 .or_default()
                 .push(field);
+        }
+
+        // --- 3. Validate manual IDs when auto-assignment is disabled ---
+        if !self.auto_assign_ids {
+            let mut all_existing_ids: HashSet<i32> = HashSet::new();
+            fn collect_ids(field: &NestedField, ids: &mut HashSet<i32>) {
+                ids.insert(field.id);
+                match field.field_type.as_ref() {
+                    Type::Struct(s) => {
+                        for f in s.fields() {
+                            collect_ids(f, ids);
+                        }
+                    }
+                    Type::List(l) => collect_ids(&l.element_field, ids),
+                    Type::Map(m) => {
+                        collect_ids(&m.key_field, ids);
+                        collect_ids(&m.value_field, ids);
+                    }
+                    Type::Primitive(_) => {}
+                }
+            }
+            for f in base_schema.as_struct().fields() {
+                collect_ids(f, &mut all_existing_ids);
+            }
+            for fields in additions_by_parent.values() {
+                for field in fields {
+                    fn check_id_collision(
+                        field: &NestedField,
+                        existing: &HashSet<i32>,
+                    ) -> std::result::Result<(), (i32, String)> {
+                        if existing.contains(&field.id) {
+                            return Err((field.id, field.name.clone()));
+                        }
+                        match field.field_type.as_ref() {
+                            Type::Struct(s) => {
+                                for f in s.fields() {
+                                    check_id_collision(f, existing)?;
+                                }
+                            }
+                            Type::List(l) => check_id_collision(&l.element_field, existing)?,
+                            Type::Map(m) => {
+                                check_id_collision(&m.key_field, existing)?;
+                                check_id_collision(&m.value_field, existing)?;
+                            }
+                            Type::Primitive(_) => {}
+                        }
+                        Ok(())
+                    }
+                    if let Err((id, name)) = check_id_collision(field, &all_existing_ids) {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!(
+                                "Cannot add column '{name}': field ID {id} collides with an existing field"
+                            ),
+                        ));
+                    }
+                }
+            }
         }
 
         // --- 4. Rebuild the schema tree with additions and deletions ---
