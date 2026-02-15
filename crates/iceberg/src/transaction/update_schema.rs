@@ -358,75 +358,106 @@ fn resolve_parent_target<'a>(
 // Schema tree rebuild
 // ---------------------------------------------------------------------------
 
+/// Accumulated field modifications applied during schema rebuild.
+///
+/// Consolidates all pending operations into a single context struct, making it
+/// easy to extend with new operation types (renames, type updates, etc.) without
+/// changing the `rebuild_fields`/`rebuild_field` signatures.
+struct FieldModifications {
+    adds: HashMap<i32, Vec<NestedFieldRef>>,
+    delete_ids: HashSet<i32>,
+    renames: HashMap<i32, String>,
+    type_updates: HashMap<i32, Type>,
+    doc_updates: HashMap<i32, Option<String>>,
+    nullability: HashMap<i32, bool>,
+}
+
+impl FieldModifications {
+    fn new(adds: HashMap<i32, Vec<NestedFieldRef>>, delete_ids: HashSet<i32>) -> Self {
+        Self {
+            adds,
+            delete_ids,
+            renames: HashMap::new(),
+            type_updates: HashMap::new(),
+            doc_updates: HashMap::new(),
+            nullability: HashMap::new(),
+        }
+    }
+}
+
 /// Rebuild a slice of fields, applying deletions and additions at every level,
 /// plus any root-level additions keyed by `TABLE_ROOT_ID`.
 fn rebuild_fields(
     fields: &[NestedFieldRef],
-    adds: &HashMap<i32, Vec<NestedFieldRef>>,
-    delete_ids: &HashSet<i32>,
-    root_id: i32,
+    mods: &FieldModifications,
+    parent_id: i32,
 ) -> Vec<NestedFieldRef> {
     fields
         .iter()
-        .filter(|f| !delete_ids.contains(&f.id))
-        .map(|f| rebuild_field(f, adds, delete_ids))
-        .chain(adds.get(&root_id).into_iter().flatten().cloned())
+        .filter(|f| !mods.delete_ids.contains(&f.id))
+        .map(|f| rebuild_field(f, mods))
+        .chain(mods.adds.get(&parent_id).into_iter().flatten().cloned())
         .collect()
 }
 
-/// Recursively rebuild a single field. If the field (or any descendant) is a struct
-/// that has pending additions, those additions are appended to the struct's fields.
-/// Fields whose IDs appear in `delete_ids` are filtered out at every struct level.
-fn rebuild_field(
-    field: &NestedFieldRef,
-    adds: &HashMap<i32, Vec<NestedFieldRef>>,
-    delete_ids: &HashSet<i32>,
-) -> NestedFieldRef {
-    match field.field_type.as_ref() {
-        Type::Primitive(_) => field.clone(),
+/// Recursively rebuild a single field, applying all pending modifications:
+/// deletions, additions, renames, type updates, doc updates, and nullability changes.
+fn rebuild_field(field: &NestedFieldRef, mods: &FieldModifications) -> NestedFieldRef {
+    let new_type = match field.field_type.as_ref() {
+        Type::Primitive(_) => {
+            if let Some(t) = mods.type_updates.get(&field.id) {
+                Box::new(t.clone())
+            } else {
+                field.field_type.clone()
+            }
+        }
         Type::Struct(s) => {
-            let new_fields = rebuild_fields(s.fields(), adds, delete_ids, field.id);
-            Arc::new(NestedField {
-                id: field.id,
-                name: field.name.clone(),
-                required: field.required,
-                field_type: Box::new(Type::Struct(StructType::new(new_fields))),
-                doc: field.doc.clone(),
-                initial_default: field.initial_default.clone(),
-                write_default: field.write_default.clone(),
-            })
+            let new_fields = rebuild_fields(s.fields(), mods, field.id);
+            Box::new(Type::Struct(StructType::new(new_fields)))
         }
         Type::List(l) => {
-            let new_element = rebuild_field(&l.element_field, adds, delete_ids);
-            Arc::new(NestedField {
-                id: field.id,
-                name: field.name.clone(),
-                required: field.required,
-                field_type: Box::new(Type::List(ListType {
-                    element_field: new_element,
-                })),
-                doc: field.doc.clone(),
-                initial_default: field.initial_default.clone(),
-                write_default: field.write_default.clone(),
-            })
+            let new_element = rebuild_field(&l.element_field, mods);
+            Box::new(Type::List(ListType {
+                element_field: new_element,
+            }))
         }
         Type::Map(m) => {
-            let new_key = rebuild_field(&m.key_field, adds, delete_ids);
-            let new_value = rebuild_field(&m.value_field, adds, delete_ids);
-            Arc::new(NestedField {
-                id: field.id,
-                name: field.name.clone(),
-                required: field.required,
-                field_type: Box::new(Type::Map(MapType {
-                    key_field: new_key,
-                    value_field: new_value,
-                })),
-                doc: field.doc.clone(),
-                initial_default: field.initial_default.clone(),
-                write_default: field.write_default.clone(),
-            })
+            let new_key = rebuild_field(&m.key_field, mods);
+            let new_value = rebuild_field(&m.value_field, mods);
+            Box::new(Type::Map(MapType {
+                key_field: new_key,
+                value_field: new_value,
+            }))
         }
-    }
+    };
+
+    let name = mods
+        .renames
+        .get(&field.id)
+        .cloned()
+        .unwrap_or_else(|| field.name.clone());
+
+    let doc = if let Some(new_doc) = mods.doc_updates.get(&field.id) {
+        new_doc.clone()
+    } else {
+        field.doc.clone()
+    };
+
+    let required = mods
+        .nullability
+        .get(&field.id)
+        .copied()
+        .unwrap_or(field.required);
+
+    Arc::new(NestedField {
+        id: field.id,
+        name,
+        required,
+        field_type: new_type,
+        doc,
+        initial_default: field.initial_default.clone(),
+        write_default: field.write_default.clone(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -606,12 +637,8 @@ impl TransactionAction for UpdateSchemaAction {
         }
 
         // --- 4. Rebuild the schema tree with additions and deletions ---
-        let new_fields = rebuild_fields(
-            base_schema.as_struct().fields(),
-            &additions_by_parent,
-            &delete_ids,
-            TABLE_ROOT_ID,
-        );
+        let mods = FieldModifications::new(additions_by_parent, delete_ids);
+        let new_fields = rebuild_fields(base_schema.as_struct().fields(), &mods, TABLE_ROOT_ID);
 
         // --- 5. Build the new schema ---
         let schema = Schema::builder()
