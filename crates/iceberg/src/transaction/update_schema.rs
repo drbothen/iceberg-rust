@@ -64,6 +64,35 @@ struct PendingNullabilityChange {
     make_optional: bool,
 }
 
+/// The position to move a field to.
+enum MovePosition {
+    /// Move to the first position in the parent struct.
+    First,
+    /// Move before the referenced column.
+    Before(String),
+    /// Move after the referenced column.
+    After(String),
+}
+
+/// A pending field move operation.
+struct PendingMove {
+    name: String,
+    position: MovePosition,
+}
+
+/// A validated move with resolved field IDs.
+struct ValidatedMove {
+    field_id: i32,
+    position: ValidatedPosition,
+}
+
+/// A validated position with resolved field IDs.
+enum ValidatedPosition {
+    First,
+    Before(i32),
+    After(i32),
+}
+
 /// Schema evolution API modeled after the Java `SchemaUpdate` implementation.
 ///
 /// This action accumulates schema modifications (column additions and deletions)
@@ -90,6 +119,7 @@ pub struct UpdateSchemaAction {
     doc_updates: Vec<PendingDocUpdate>,
     type_updates: Vec<PendingTypeUpdate>,
     nullability_changes: Vec<PendingNullabilityChange>,
+    moves: Vec<PendingMove>,
     auto_assign_ids: bool,
     case_sensitive: bool,
     allow_incompatible_changes: bool,
@@ -105,6 +135,7 @@ impl UpdateSchemaAction {
             doc_updates: Vec::new(),
             type_updates: Vec::new(),
             nullability_changes: Vec::new(),
+            moves: Vec::new(),
             auto_assign_ids: true,
             case_sensitive: true,
             allow_incompatible_changes: false,
@@ -356,6 +387,35 @@ impl UpdateSchemaAction {
         self
     }
 
+    // --- Column moves ---
+
+    /// Move a column to the first position within its parent struct.
+    pub fn move_first(mut self, name: impl ToString) -> Self {
+        self.moves.push(PendingMove {
+            name: name.to_string(),
+            position: MovePosition::First,
+        });
+        self
+    }
+
+    /// Move a column to appear before another column in the same parent struct.
+    pub fn move_before(mut self, name: impl ToString, before_name: impl ToString) -> Self {
+        self.moves.push(PendingMove {
+            name: name.to_string(),
+            position: MovePosition::Before(before_name.to_string()),
+        });
+        self
+    }
+
+    /// Move a column to appear after another column in the same parent struct.
+    pub fn move_after(mut self, name: impl ToString, after_name: impl ToString) -> Self {
+        self.moves.push(PendingMove {
+            name: name.to_string(),
+            position: MovePosition::After(after_name.to_string()),
+        });
+        self
+    }
+
     // --- Internal helpers ---
 
     fn add_field_internal(mut self, parent: Option<String>, field: NestedFieldRef) -> Self {
@@ -586,6 +646,137 @@ fn rebuild_field(field: &NestedFieldRef, mods: &FieldModifications) -> NestedFie
 }
 
 // ---------------------------------------------------------------------------
+// Move application
+// ---------------------------------------------------------------------------
+
+/// Apply a sequence of moves to a mutable list of fields.
+///
+/// Follows the same semantics as Java's `SchemaUpdate.ApplyChanges.moveFields()`:
+/// for each move, remove the field from its current position and re-insert it
+/// at the target position. The moves are applied sequentially, so later moves
+/// see the results of earlier moves.
+fn apply_moves(fields: &mut Vec<NestedFieldRef>, moves: &[ValidatedMove]) {
+    for m in moves {
+        let Some(pos) = fields.iter().position(|f| f.id == m.field_id) else {
+            continue;
+        };
+        let field = fields.remove(pos);
+        match &m.position {
+            ValidatedPosition::First => fields.insert(0, field),
+            ValidatedPosition::Before(ref_id) => {
+                let ref_pos = fields
+                    .iter()
+                    .position(|f| f.id == *ref_id)
+                    .expect("reference field for Before move not found after rebuild");
+                fields.insert(ref_pos, field);
+            }
+            ValidatedPosition::After(ref_id) => {
+                let ref_pos = fields
+                    .iter()
+                    .position(|f| f.id == *ref_id)
+                    .expect("reference field for After move not found after rebuild");
+                fields.insert(ref_pos + 1, field);
+            }
+        }
+    }
+}
+
+/// Recursively apply moves at every struct level in the schema tree.
+fn apply_moves_recursive(
+    fields: &mut Vec<NestedFieldRef>,
+    moves_by_parent: &HashMap<i32, Vec<ValidatedMove>>,
+    parent_id: i32,
+) {
+    // Apply moves at this level.
+    if let Some(moves) = moves_by_parent.get(&parent_id) {
+        apply_moves(fields, moves);
+    }
+
+    // Recurse into nested structs, lists, and maps.
+    // We need index-based iteration because we mutate fields[i] in place.
+    #[allow(clippy::needless_range_loop)]
+    for i in 0..fields.len() {
+        let field = fields[i].clone();
+        let needs_recurse = match field.field_type.as_ref() {
+            Type::Struct(_) | Type::List(_) | Type::Map(_) => true,
+            Type::Primitive(_) => false,
+        };
+        if !needs_recurse {
+            continue;
+        }
+        match field.field_type.as_ref() {
+            Type::Struct(s) => {
+                let mut child_fields: Vec<NestedFieldRef> = s.fields().to_vec();
+                apply_moves_recursive(&mut child_fields, moves_by_parent, field.id);
+                fields[i] = Arc::new(NestedField {
+                    id: field.id,
+                    name: field.name.clone(),
+                    required: field.required,
+                    field_type: Box::new(Type::Struct(StructType::new(child_fields))),
+                    doc: field.doc.clone(),
+                    initial_default: field.initial_default.clone(),
+                    write_default: field.write_default.clone(),
+                });
+            }
+            Type::List(l) => {
+                if let Type::Struct(s) = l.element_field.field_type.as_ref() {
+                    let mut child_fields: Vec<NestedFieldRef> = s.fields().to_vec();
+                    apply_moves_recursive(&mut child_fields, moves_by_parent, l.element_field.id);
+                    let new_element = Arc::new(NestedField {
+                        id: l.element_field.id,
+                        name: l.element_field.name.clone(),
+                        required: l.element_field.required,
+                        field_type: Box::new(Type::Struct(StructType::new(child_fields))),
+                        doc: l.element_field.doc.clone(),
+                        initial_default: l.element_field.initial_default.clone(),
+                        write_default: l.element_field.write_default.clone(),
+                    });
+                    fields[i] = Arc::new(NestedField {
+                        id: field.id,
+                        name: field.name.clone(),
+                        required: field.required,
+                        field_type: Box::new(Type::List(ListType {
+                            element_field: new_element,
+                        })),
+                        doc: field.doc.clone(),
+                        initial_default: field.initial_default.clone(),
+                        write_default: field.write_default.clone(),
+                    });
+                }
+            }
+            Type::Map(m) => {
+                if let Type::Struct(s) = m.value_field.field_type.as_ref() {
+                    let mut child_fields: Vec<NestedFieldRef> = s.fields().to_vec();
+                    apply_moves_recursive(&mut child_fields, moves_by_parent, m.value_field.id);
+                    let new_value = Arc::new(NestedField {
+                        id: m.value_field.id,
+                        name: m.value_field.name.clone(),
+                        required: m.value_field.required,
+                        field_type: Box::new(Type::Struct(StructType::new(child_fields))),
+                        doc: m.value_field.doc.clone(),
+                        initial_default: m.value_field.initial_default.clone(),
+                        write_default: m.value_field.write_default.clone(),
+                    });
+                    fields[i] = Arc::new(NestedField {
+                        id: field.id,
+                        name: field.name.clone(),
+                        required: field.required,
+                        field_type: Box::new(Type::Map(MapType {
+                            key_field: m.key_field.clone(),
+                            value_field: new_value,
+                        })),
+                        doc: field.doc.clone(),
+                        initial_default: field.initial_default.clone(),
+                        write_default: field.write_default.clone(),
+                    });
+                }
+            }
+            Type::Primitive(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TransactionAction implementation
 // ---------------------------------------------------------------------------
 
@@ -641,6 +832,8 @@ impl TransactionAction for UpdateSchemaAction {
         // We assign IDs inline (before grouping) to preserve the caller's insertion order,
         // since HashMap iteration order is non-deterministic.
         let mut additions_by_parent: HashMap<i32, Vec<NestedFieldRef>> = HashMap::new();
+        // Track added field names → (field_id, parent_id) for move resolution.
+        let mut added_name_to_id: HashMap<String, (i32, i32)> = HashMap::new();
 
         for pending in &self.additions {
             // Check that name does not contain ".".
@@ -716,7 +909,14 @@ impl TransactionAction for UpdateSchemaAction {
             additions_by_parent
                 .entry(parent_id)
                 .or_default()
-                .push(field);
+                .push(field.clone());
+
+            // Record the added field's full name for move resolution.
+            let full_name = match &pending.parent {
+                None => field.name.clone(),
+                Some(parent_path) => format!("{}.{}", parent_path, field.name),
+            };
+            added_name_to_id.insert(full_name, (field.id, parent_id));
         }
 
         // --- 3. Validate manual IDs when auto-assignment is disabled ---
@@ -941,15 +1141,126 @@ impl TransactionAction for UpdateSchemaAction {
             }
         }
 
-        // --- 7. Rebuild the schema tree with all modifications ---
+        // --- 7. Validate moves ---
+        // Build a name→(field_id, parent_id) resolver that accounts for:
+        //   a) existing fields in the base schema
+        //   b) pending renames (new_name → original field's ID & parent)
+        //   c) newly added fields
+        let parent_map = crate::spec::schema::index::index_parents(base_schema.as_struct())?;
+
+        let resolve_for_move = |name: &str| -> Result<(i32, i32)> {
+            // 1. Try base schema (existing fields, including deleted ones —
+            //    the caller is responsible for checking delete_ids).
+            let base_field = if self.case_sensitive {
+                base_schema.field_by_name(name)
+            } else {
+                base_schema.field_by_name_case_insensitive(name)
+            };
+            if let Some(field) = base_field {
+                let pid = parent_map.get(&field.id).copied().unwrap_or(TABLE_ROOT_ID);
+                return Ok((field.id, pid));
+            }
+
+            // 2. Try pending renames (user may reference the new name).
+            for (field_id, new_name) in &rename_map {
+                let matches = if self.case_sensitive {
+                    new_name == name
+                } else {
+                    new_name.to_lowercase() == name.to_lowercase()
+                };
+                if matches {
+                    let pid = parent_map.get(field_id).copied().unwrap_or(TABLE_ROOT_ID);
+                    return Ok((*field_id, pid));
+                }
+            }
+
+            // 3. Try newly added fields.
+            if let Some(&(field_id, parent_id)) = added_name_to_id.get(name) {
+                return Ok((field_id, parent_id));
+            }
+
+            Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                format!("Cannot move missing column: {name}"),
+            ))
+        };
+
+        let mut moves_by_parent: HashMap<i32, Vec<ValidatedMove>> = HashMap::new();
+        for pending in &self.moves {
+            let (field_id, field_parent_id) = resolve_for_move(&pending.name)?;
+
+            if delete_ids.contains(&field_id) {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    format!("Cannot move a deleted column: {}", pending.name),
+                ));
+            }
+
+            let validated_pos = match &pending.position {
+                MovePosition::First => ValidatedPosition::First,
+                MovePosition::Before(ref_name) => {
+                    let (ref_id, ref_parent_id) = resolve_for_move(ref_name)?;
+                    if field_id == ref_id {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!("Cannot move '{}' before itself", pending.name),
+                        ));
+                    }
+                    if field_parent_id != ref_parent_id {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!(
+                                "Cannot move '{}' before '{}': fields are in different structs",
+                                pending.name, ref_name
+                            ),
+                        ));
+                    }
+                    ValidatedPosition::Before(ref_id)
+                }
+                MovePosition::After(ref_name) => {
+                    let (ref_id, ref_parent_id) = resolve_for_move(ref_name)?;
+                    if field_id == ref_id {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!("Cannot move '{}' after itself", pending.name),
+                        ));
+                    }
+                    if field_parent_id != ref_parent_id {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!(
+                                "Cannot move '{}' after '{}': fields are in different structs",
+                                pending.name, ref_name
+                            ),
+                        ));
+                    }
+                    ValidatedPosition::After(ref_id)
+                }
+            };
+
+            moves_by_parent
+                .entry(field_parent_id)
+                .or_default()
+                .push(ValidatedMove {
+                    field_id,
+                    position: validated_pos,
+                });
+        }
+
+        // --- 8. Rebuild the schema tree with all modifications ---
         let mut mods = FieldModifications::new(additions_by_parent, delete_ids);
         mods.renames = rename_map;
         mods.doc_updates = doc_update_map;
         mods.type_updates = type_update_map;
         mods.nullability = nullability_map;
-        let new_fields = rebuild_fields(base_schema.as_struct().fields(), &mods, TABLE_ROOT_ID);
+        let mut new_fields = rebuild_fields(base_schema.as_struct().fields(), &mods, TABLE_ROOT_ID);
 
-        // --- 8. Build the new schema ---
+        // --- 9. Apply moves (after additions are in place) ---
+        if !moves_by_parent.is_empty() {
+            apply_moves_recursive(&mut new_fields, &moves_by_parent, TABLE_ROOT_ID);
+        }
+
+        // --- 10. Build the new schema ---
         let schema = Schema::builder()
             .with_fields(new_fields)
             .with_identifier_field_ids(base_schema.identifier_field_ids())
@@ -2161,5 +2472,211 @@ mod tests {
         };
         assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(err.message().contains("allow_incompatible_changes"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Move tests
+    // -----------------------------------------------------------------------
+
+    /// Helper to extract field names in order from a schema.
+    fn root_field_names(schema: &crate::spec::Schema) -> Vec<String> {
+        schema
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_move_first() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Move "z" to first position. Original order: x, y, z
+        let action = tx.update_schema().move_first("z");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert_eq!(root_field_names(new_schema), vec!["z", "x", "y"]);
+    }
+
+    #[tokio::test]
+    async fn test_move_before() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Move "z" before "x". Original: x, y, z → z, x, y
+        let action = tx.update_schema().move_before("z", "x");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert_eq!(root_field_names(new_schema), vec!["z", "x", "y"]);
+    }
+
+    #[tokio::test]
+    async fn test_move_after() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Move "x" after "z". Original: x, y, z → y, z, x
+        let action = tx.update_schema().move_after("x", "z");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert_eq!(root_field_names(new_schema), vec!["y", "z", "x"]);
+    }
+
+    #[tokio::test]
+    async fn test_move_nested_field() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // person has fields: name(5), age(6). Move age before name.
+        let action = tx.update_schema().move_before("person.age", "person.name");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let person = new_schema
+            .field_by_name("person")
+            .expect("person should exist");
+        let person_struct = match person.field_type.as_ref() {
+            Type::Struct(s) => s,
+            _ => panic!("person should be a struct"),
+        };
+        let field_names: Vec<&str> = person_struct
+            .fields()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(field_names, vec!["age", "name"]);
+    }
+
+    #[tokio::test]
+    async fn test_move_different_parent_fails() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // "x" is root-level, "person.name" is nested. Different parents.
+        let action = tx.update_schema().move_before("x", "person.name");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject move across different structs"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("different structs"));
+    }
+
+    #[tokio::test]
+    async fn test_move_nonexistent_column_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().move_first("nonexistent");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject moving a nonexistent column"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("missing column"));
+    }
+
+    #[tokio::test]
+    async fn test_move_deleted_column_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().delete_column("z").move_first("z");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject moving a deleted column"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("deleted"));
+    }
+
+    #[tokio::test]
+    async fn test_multiple_moves_sequential() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Original: x, y, z
+        // Move z first → z, x, y
+        // Move y first → y, z, x
+        let action = tx.update_schema().move_first("z").move_first("y");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert_eq!(root_field_names(new_schema), vec!["y", "z", "x"]);
+    }
+
+    #[tokio::test]
+    async fn test_move_self_before_fails() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().move_before("z", "z");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject moving before itself"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.message().contains("before itself"));
+    }
+
+    #[tokio::test]
+    async fn test_move_newly_added_column() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Add a new column and immediately move it to first position.
+        let action = tx
+            .update_schema()
+            .add_column("w", Type::Primitive(PrimitiveType::Boolean))
+            .move_first("w");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert_eq!(root_field_names(new_schema), vec!["w", "x", "y", "z"]);
     }
 }
