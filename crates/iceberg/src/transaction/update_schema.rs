@@ -3220,13 +3220,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_union_by_name_widens_types() {
-        let table = make_v2_table();
-        let tx = Transaction::new(&table);
-
-        // Union schema has "x" as int (narrower than existing long).
-        // Since long is already wide enough, no update needed.
-        // Also has "y" as... hmm, we need a test where the union is wider.
-        // Let's use the type_tests table which has a float column.
+        // Use the type_tests table which has a float column we can widen.
         let table = make_v2_table_for_type_tests();
         let tx = Transaction::new(&table);
 
