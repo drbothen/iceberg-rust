@@ -409,3 +409,191 @@ async fn test_delete_field() {
         "deleting a non-existent column should fail"
     );
 }
+
+/// Renames a column and verifies the schema persists with the new name
+/// through the catalog round-trip.
+#[tokio::test]
+async fn test_rename_field() {
+    let fixture = get_test_fixture();
+    let rest_catalog = RestCatalogBuilder::default()
+        .load("rest", fixture.catalog_config.clone())
+        .await
+        .unwrap();
+    let ns = random_ns().await;
+    let schema = test_schema();
+
+    let table_creation = TableCreation::builder()
+        .name("t_rename".to_string())
+        .schema(schema.clone())
+        .build();
+
+    let table = rest_catalog
+        .create_table(ns.name(), table_creation)
+        .await
+        .unwrap();
+
+    // Rename "baz" (optional, non-identifier) to "active".
+    let tx = Transaction::new(&table);
+    let rename_action = tx.update_schema().rename_column("baz", "active");
+    let tx = rename_action.apply(tx).unwrap();
+    let table = tx.commit(&rest_catalog).await.unwrap();
+
+    // Verify the schema in the catalog.
+    let schema = table.metadata().current_schema();
+    assert!(
+        schema.field_by_name("active").is_some(),
+        "renamed field should exist as 'active'"
+    );
+    assert!(
+        schema.field_by_name("baz").is_none(),
+        "old name 'baz' should no longer exist"
+    );
+
+    // The field ID should be preserved (field 3).
+    let active_field = schema.field_by_name("active").unwrap();
+    assert_eq!(active_field.id, 3);
+}
+
+/// Promotes a column type (int → long) and verifies it persists.
+#[tokio::test]
+async fn test_type_promotion() {
+    let fixture = get_test_fixture();
+    let rest_catalog = RestCatalogBuilder::default()
+        .load("rest", fixture.catalog_config.clone())
+        .await
+        .unwrap();
+    let ns = random_ns().await;
+    let schema = test_schema();
+
+    let table_creation = TableCreation::builder()
+        .name("t_promote".to_string())
+        .schema(schema.clone())
+        .build();
+
+    let table = rest_catalog
+        .create_table(ns.name(), table_creation)
+        .await
+        .unwrap();
+
+    // Promote "bar" from int to long.
+    let tx = Transaction::new(&table);
+    let update_action = tx.update_schema().update_column(
+        "bar",
+        iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+    );
+    let tx = update_action.apply(tx).unwrap();
+    let table = tx.commit(&rest_catalog).await.unwrap();
+
+    let schema = table.metadata().current_schema();
+    let bar_field = schema.field_by_name("bar").unwrap();
+    assert_eq!(
+        *bar_field.field_type,
+        iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+        "bar should be promoted to long"
+    );
+    assert_eq!(bar_field.id, 2, "field ID should be preserved");
+}
+
+/// Moves columns and verifies the catalog schema reflects the new order.
+#[tokio::test]
+async fn test_column_reorder() {
+    let fixture = get_test_fixture();
+    let rest_catalog = RestCatalogBuilder::default()
+        .load("rest", fixture.catalog_config.clone())
+        .await
+        .unwrap();
+    let ns = random_ns().await;
+    let schema = test_schema();
+
+    let table_creation = TableCreation::builder()
+        .name("t_reorder".to_string())
+        .schema(schema.clone())
+        .build();
+
+    let table = rest_catalog
+        .create_table(ns.name(), table_creation)
+        .await
+        .unwrap();
+
+    // Original order: foo, bar, baz.
+    // Move baz to first position.
+    let tx = Transaction::new(&table);
+    let move_action = tx.update_schema().move_first("baz");
+    let tx = move_action.apply(tx).unwrap();
+    let table = tx.commit(&rest_catalog).await.unwrap();
+
+    let schema = table.metadata().current_schema();
+    let field_names: Vec<&str> = schema
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(field_names, vec!["baz", "foo", "bar"]);
+}
+
+/// Combines multiple schema evolution operations in a single transaction:
+/// add, delete, and rename.
+#[tokio::test]
+async fn test_combined_evolution() {
+    let fixture = get_test_fixture();
+    let rest_catalog = RestCatalogBuilder::default()
+        .load("rest", fixture.catalog_config.clone())
+        .await
+        .unwrap();
+    let ns = random_ns().await;
+    let schema = test_schema();
+
+    let table_creation = TableCreation::builder()
+        .name("t_combined".to_string())
+        .schema(schema.clone())
+        .build();
+
+    let table = rest_catalog
+        .create_table(ns.name(), table_creation)
+        .await
+        .unwrap();
+
+    // In one transaction:
+    // - Delete "baz" (optional, non-identifier)
+    // - Rename "foo" to "name"
+    // - Add a new column "status"
+    let tx = Transaction::new(&table);
+    let action = tx
+        .update_schema()
+        .delete_column("baz")
+        .rename_column("foo", "name")
+        .add_column(
+            "status",
+            iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String),
+        );
+    let tx = action.apply(tx).unwrap();
+    let table = tx.commit(&rest_catalog).await.unwrap();
+
+    let schema = table.metadata().current_schema();
+
+    // "baz" should be gone.
+    assert!(schema.field_by_name("baz").is_none());
+
+    // "foo" renamed to "name".
+    assert!(schema.field_by_name("foo").is_none());
+    let name_field = schema.field_by_name("name").unwrap();
+    assert_eq!(
+        name_field.id, 1,
+        "field ID should be preserved after rename"
+    );
+
+    // "status" should be added.
+    let status_field = schema.field_by_name("status").unwrap();
+    assert_eq!(status_field.id, 4, "new field should get next ID");
+    assert!(!status_field.required);
+    assert_eq!(
+        *status_field.field_type,
+        iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String)
+    );
+
+    // "bar" should be unchanged.
+    let bar_field = schema.field_by_name("bar").unwrap();
+    assert_eq!(bar_field.id, 2);
+    assert!(bar_field.required);
+}
