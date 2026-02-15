@@ -67,7 +67,6 @@ pub(crate) trait SnapshotProduceOperation: Send + Sync {
     fn operation(&self) -> Operation;
 
     /// Returns manifest entries that should be marked as deleted in the new snapshot.
-    #[allow(unused)]
     fn delete_entries(
         &self,
         snapshot_produce: &SnapshotProducer,
@@ -114,6 +113,7 @@ pub(crate) struct SnapshotProducer<'a> {
     key_metadata: Option<Vec<u8>>,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
+    deleted_data_files: Vec<DataFile>,
     // A counter used to generate unique manifest file names.
     // It starts from 0 and increments for each new manifest file.
     // Note: This counter is limited to the range of (0..u64::MAX).
@@ -127,6 +127,7 @@ impl<'a> SnapshotProducer<'a> {
         key_metadata: Option<Vec<u8>>,
         snapshot_properties: HashMap<String, String>,
         added_data_files: Vec<DataFile>,
+        deleted_data_files: Vec<DataFile>,
     ) -> Self {
         Self {
             table,
@@ -135,6 +136,7 @@ impl<'a> SnapshotProducer<'a> {
             key_metadata,
             snapshot_properties,
             added_data_files,
+            deleted_data_files,
             manifest_counter: (0..),
         }
     }
@@ -158,6 +160,51 @@ impl<'a> SnapshotProducer<'a> {
                 data_file.partition(),
                 self.table.metadata().default_partition_type(),
             )?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn validate_files_to_delete(&self) -> Result<()> {
+        if self.deleted_data_files.is_empty() {
+            return Ok(());
+        }
+
+        let files_to_delete: HashSet<&str> = self
+            .deleted_data_files
+            .iter()
+            .map(|f| f.file_path.as_str())
+            .collect();
+
+        let mut found_files = HashSet::new();
+        if let Some(current_snapshot) = self.table.metadata().current_snapshot() {
+            let manifest_list = current_snapshot
+                .load_manifest_list(self.table.file_io(), &self.table.metadata_ref())
+                .await?;
+            for manifest_file in manifest_list.entries() {
+                let manifest = manifest_file.load_manifest(self.table.file_io()).await?;
+                for entry in manifest.entries() {
+                    if entry.is_alive() && files_to_delete.contains(entry.file_path()) {
+                        found_files.insert(entry.file_path().to_string());
+                    }
+                }
+            }
+        }
+
+        let missing: Vec<&str> = files_to_delete
+            .iter()
+            .filter(|f| !found_files.contains(**f))
+            .copied()
+            .collect();
+
+        if !missing.is_empty() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Cannot delete files not found in current snapshot: {}",
+                    missing.join(", ")
+                ),
+            ));
         }
 
         Ok(())
@@ -319,6 +366,25 @@ impl<'a> SnapshotProducer<'a> {
         writer.write_manifest_file().await
     }
 
+    // Write manifest file for deleted data files and return the ManifestFile for ManifestList.
+    async fn write_deleted_manifest(
+        &mut self,
+        deleted_entries: Vec<ManifestEntry>,
+    ) -> Result<ManifestFile> {
+        if deleted_entries.is_empty() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "No deleted entries found when writing a deleted manifest file",
+            ));
+        }
+
+        let mut writer = self.new_manifest_writer(ManifestContentType::Data)?;
+        for entry in deleted_entries {
+            writer.add_delete_entry(entry)?;
+        }
+        writer.write_manifest_file().await
+    }
+
     async fn manifest_file<OP: SnapshotProduceOperation, MP: ManifestProcess>(
         &mut self,
         snapshot_produce_operation: &OP,
@@ -329,10 +395,13 @@ impl<'a> SnapshotProducer<'a> {
         // TODO: Allowing snapshot property setup with no added data files is a workaround.
         // We should clean it up after all necessary actions are supported.
         // For details, please refer to https://github.com/apache/iceberg-rust/issues/1548
-        if self.added_data_files.is_empty() && self.snapshot_properties.is_empty() {
+        if self.added_data_files.is_empty()
+            && self.deleted_data_files.is_empty()
+            && self.snapshot_properties.is_empty()
+        {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
-                "No added data files or added snapshot properties found when write a manifest file",
+                "No added data files, deleted data files, or snapshot properties found when writing a manifest file",
             ));
         }
 
@@ -345,8 +414,12 @@ impl<'a> SnapshotProducer<'a> {
             manifest_files.push(added_manifest);
         }
 
-        // # TODO
-        // Support process delete entries.
+        // Process deleted entries.
+        let deleted_entries = snapshot_produce_operation.delete_entries(self).await?;
+        if !deleted_entries.is_empty() {
+            let deleted_manifest = self.write_deleted_manifest(deleted_entries).await?;
+            manifest_files.push(deleted_manifest);
+        }
 
         let manifest_files = manifest_process.process_manifests(self, manifest_files);
         Ok(manifest_files)
@@ -383,10 +456,17 @@ impl<'a> SnapshotProducer<'a> {
             );
         }
 
-        let previous_snapshot = table_metadata
-            .snapshot_by_id(self.snapshot_id)
-            .and_then(|snapshot| snapshot.parent_snapshot_id())
-            .and_then(|parent_id| table_metadata.snapshot_by_id(parent_id));
+        for data_file in &self.deleted_data_files {
+            summary_collector.remove_file(
+                data_file,
+                table_metadata.current_schema().clone(),
+                table_metadata.default_partition_spec().clone(),
+            );
+        }
+
+        // The previous snapshot is the current snapshot of the table before this
+        // operation. We use it to carry forward totals in the summary.
+        let previous_snapshot = table_metadata.current_snapshot();
 
         let mut additional_properties = summary_collector.build();
         additional_properties.extend(self.snapshot_properties.clone());
