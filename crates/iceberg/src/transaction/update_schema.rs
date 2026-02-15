@@ -121,6 +121,7 @@ pub struct UpdateSchemaAction {
     nullability_changes: Vec<PendingNullabilityChange>,
     moves: Vec<PendingMove>,
     identifier_field_names: Option<Vec<String>>,
+    union_schemas: Vec<Schema>,
     auto_assign_ids: bool,
     case_sensitive: bool,
     allow_incompatible_changes: bool,
@@ -138,6 +139,7 @@ impl UpdateSchemaAction {
             nullability_changes: Vec::new(),
             moves: Vec::new(),
             identifier_field_names: None,
+            union_schemas: Vec::new(),
             auto_assign_ids: true,
             case_sensitive: true,
             allow_incompatible_changes: false,
@@ -430,6 +432,26 @@ impl UpdateSchemaAction {
     /// and all ancestor structs must also be required.
     pub fn set_identifier_fields(mut self, names: Vec<String>) -> Self {
         self.identifier_field_names = Some(names);
+        self
+    }
+
+    // --- Union by name ---
+
+    /// Merge another schema into this schema by matching column names.
+    ///
+    /// For each field in the provided schema:
+    /// - If the field does not exist in the base schema, it is added.
+    /// - If the field exists but is optional in the new schema and required in the
+    ///   base schema, the base field is made optional.
+    /// - If the field exists with a narrower type (e.g. `int` vs `long`), the type
+    ///   is widened to the new schema's type.
+    /// - If the field exists with a different doc, the doc is updated.
+    /// - For struct fields, the merge recurses into nested fields.
+    ///
+    /// This follows the same algorithm as Java's `UnionByNameVisitor` and
+    /// Python's `_UnionByNameVisitor`.
+    pub fn union_by_name_with(mut self, schema: Schema) -> Self {
+        self.union_schemas.push(schema);
         self
     }
 
@@ -794,6 +816,186 @@ fn apply_moves_recursive(
 }
 
 // ---------------------------------------------------------------------------
+// Union by name decomposition
+// ---------------------------------------------------------------------------
+
+/// Accumulated operations decomposed from union schemas into the same
+/// pending-operation types used by the rest of the commit pipeline.
+struct UnionOps {
+    additions: Vec<PendingAdd>,
+    type_updates: Vec<PendingTypeUpdate>,
+    nullability_changes: Vec<PendingNullabilityChange>,
+    doc_updates: Vec<PendingDocUpdate>,
+}
+
+impl UnionOps {
+    fn new() -> Self {
+        Self {
+            additions: Vec::new(),
+            type_updates: Vec::new(),
+            nullability_changes: Vec::new(),
+            doc_updates: Vec::new(),
+        }
+    }
+}
+
+/// Decompose a union schema into pending add/update/nullability/doc operations
+/// by walking the union schema against the base schema and comparing fields
+/// by name at each struct level.
+fn decompose_union_schema(
+    base_schema: &Schema,
+    union_schema: &Schema,
+    case_sensitive: bool,
+) -> Result<UnionOps> {
+    let mut ops = UnionOps::new();
+    decompose_union_fields(
+        base_schema.as_struct().fields(),
+        union_schema.as_struct().fields(),
+        None,
+        case_sensitive,
+        &mut ops,
+    )?;
+    Ok(ops)
+}
+
+/// Recursively walk union fields against base fields, emitting pending operations
+/// for new columns, type widenings, nullability relaxations, and doc updates.
+fn decompose_union_fields(
+    base_fields: &[NestedFieldRef],
+    union_fields: &[NestedFieldRef],
+    parent_path: Option<&str>,
+    case_sensitive: bool,
+    ops: &mut UnionOps,
+) -> Result<()> {
+    for union_field in union_fields {
+        let base_field = find_field_by_name(base_fields, &union_field.name, case_sensitive);
+
+        match base_field {
+            None => {
+                // Field is new in the union schema — add it.
+                ops.additions.push(PendingAdd {
+                    parent: parent_path.map(|s| s.to_string()),
+                    field: Arc::new(NestedField {
+                        id: 0, // placeholder, reassigned at commit time
+                        name: union_field.name.clone(),
+                        required: union_field.required,
+                        field_type: union_field.field_type.clone(),
+                        doc: union_field.doc.clone(),
+                        initial_default: union_field.initial_default.clone(),
+                        write_default: union_field.write_default.clone(),
+                    }),
+                });
+            }
+            Some(existing) => {
+                let full_name = match parent_path {
+                    Some(p) => format!("{p}.{}", existing.name),
+                    None => existing.name.clone(),
+                };
+
+                // Nullability: if union field is optional and existing is required → relax.
+                if !union_field.required && existing.required {
+                    ops.nullability_changes.push(PendingNullabilityChange {
+                        name: full_name.clone(),
+                        make_optional: true,
+                    });
+                }
+
+                // Compare types and recurse into nested structures.
+                match (
+                    existing.field_type.as_ref(),
+                    union_field.field_type.as_ref(),
+                ) {
+                    (Type::Primitive(existing_prim), Type::Primitive(union_prim)) => {
+                        if existing_prim != union_prim
+                            && !is_type_promotion_allowed(union_prim, existing_prim)
+                        {
+                            // Union type cannot be promoted to existing type, meaning
+                            // the union type is wider — queue a type update.
+                            // (If the reverse promotion is also invalid, the commit
+                            // validation will catch it.)
+                            ops.type_updates.push(PendingTypeUpdate {
+                                name: full_name.clone(),
+                                new_type: union_field.field_type.as_ref().clone(),
+                            });
+                        }
+                        // else: existing type is already wide enough → noop
+                    }
+                    (Type::Struct(existing_struct), Type::Struct(union_struct)) => {
+                        decompose_union_fields(
+                            existing_struct.fields(),
+                            union_struct.fields(),
+                            Some(&full_name),
+                            case_sensitive,
+                            ops,
+                        )?;
+                    }
+                    (Type::List(existing_list), Type::List(union_list)) => {
+                        // Recurse into struct elements if both list elements are structs.
+                        if let (Type::Struct(es), Type::Struct(us)) = (
+                            existing_list.element_field.field_type.as_ref(),
+                            union_list.element_field.field_type.as_ref(),
+                        ) {
+                            decompose_union_fields(
+                                es.fields(),
+                                us.fields(),
+                                Some(&full_name),
+                                case_sensitive,
+                                ops,
+                            )?;
+                        }
+                    }
+                    (Type::Map(existing_map), Type::Map(union_map)) => {
+                        // Recurse into struct values if both map values are structs.
+                        if let (Type::Struct(es), Type::Struct(us)) = (
+                            existing_map.value_field.field_type.as_ref(),
+                            union_map.value_field.field_type.as_ref(),
+                        ) {
+                            decompose_union_fields(
+                                es.fields(),
+                                us.fields(),
+                                Some(&full_name),
+                                case_sensitive,
+                                ops,
+                            )?;
+                        }
+                    }
+                    _ => {
+                        // Mismatched type categories (e.g. struct vs primitive) are
+                        // silently skipped here; if the user also queued an explicit
+                        // type update, commit validation will handle it.
+                    }
+                }
+
+                // Doc update: if union field has a doc that differs from existing.
+                if let Some(ref union_doc) = union_field.doc
+                    && existing.doc.as_deref() != Some(union_doc)
+                {
+                    ops.doc_updates.push(PendingDocUpdate {
+                        name: full_name,
+                        new_doc: Some(union_doc.clone()),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Find a field by name within a slice of fields, respecting case sensitivity.
+fn find_field_by_name<'a>(
+    fields: &'a [NestedFieldRef],
+    name: &str,
+    case_sensitive: bool,
+) -> Option<&'a NestedFieldRef> {
+    if case_sensitive {
+        fields.iter().find(|f| f.name == name)
+    } else {
+        let lower = name.to_lowercase();
+        fields.iter().find(|f| f.name.to_lowercase() == lower)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TransactionAction implementation
 // ---------------------------------------------------------------------------
 
@@ -802,6 +1004,19 @@ impl TransactionAction for UpdateSchemaAction {
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
         let base_schema = table.metadata().current_schema();
         let mut last_column_id = table.metadata().last_column_id();
+
+        // --- 0. Decompose union schemas into pending operations ---
+        let union_ops = {
+            let mut combined = UnionOps::new();
+            for union_schema in &self.union_schemas {
+                let ops = decompose_union_schema(base_schema, union_schema, self.case_sensitive)?;
+                combined.additions.extend(ops.additions);
+                combined.type_updates.extend(ops.type_updates);
+                combined.nullability_changes.extend(ops.nullability_changes);
+                combined.doc_updates.extend(ops.doc_updates);
+            }
+            combined
+        };
 
         // --- 1. Validate deletes ---
         let delete_ids = self
@@ -852,7 +1067,7 @@ impl TransactionAction for UpdateSchemaAction {
         // Track added field names → (field_id, parent_id) for move resolution.
         let mut added_name_to_id: HashMap<String, (i32, i32)> = HashMap::new();
 
-        for pending in &self.additions {
+        for pending in union_ops.additions.iter().chain(self.additions.iter()) {
             // Check that name does not contain ".".
             if pending.field.name.contains('.') {
                 return Err(Error::new(
@@ -1057,7 +1272,7 @@ impl TransactionAction for UpdateSchemaAction {
 
         // --- 5. Validate doc updates ---
         let mut doc_update_map: HashMap<i32, Option<String>> = HashMap::new();
-        for pending in &self.doc_updates {
+        for pending in union_ops.doc_updates.iter().chain(self.doc_updates.iter()) {
             let field = self.resolve_field(base_schema, &pending.name)?;
 
             if delete_ids.contains(&field.id) {
@@ -1072,7 +1287,11 @@ impl TransactionAction for UpdateSchemaAction {
 
         // --- 6. Validate type updates ---
         let mut type_update_map: HashMap<i32, Type> = HashMap::new();
-        for pending in &self.type_updates {
+        for pending in union_ops
+            .type_updates
+            .iter()
+            .chain(self.type_updates.iter())
+        {
             let field = self.resolve_field(base_schema, &pending.name)?;
 
             if delete_ids.contains(&field.id) {
@@ -1112,7 +1331,11 @@ impl TransactionAction for UpdateSchemaAction {
 
         // --- 6a. Validate nullability changes ---
         let mut nullability_map: HashMap<i32, bool> = HashMap::new();
-        for pending in &self.nullability_changes {
+        for pending in union_ops
+            .nullability_changes
+            .iter()
+            .chain(self.nullability_changes.iter())
+        {
             let field = self.resolve_field(base_schema, &pending.name)?;
 
             if delete_ids.contains(&field.id) {
@@ -2940,5 +3163,174 @@ mod tests {
         // Verify name is now required.
         let name_field = new_schema.field_by_name("name").unwrap();
         assert!(name_field.required);
+    }
+
+    // -----------------------------------------------------------------------
+    // Union by name tests
+    // -----------------------------------------------------------------------
+
+    /// Helper: build a Schema directly for union_by_name_with tests.
+    fn build_schema(fields: Vec<crate::spec::NestedFieldRef>) -> crate::spec::Schema {
+        crate::spec::Schema::builder()
+            .with_fields(fields)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_union_by_name_adds_missing_columns() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Union schema has an extra column "w".
+        let union_schema = build_schema(vec![
+            Arc::new(NestedField::required(
+                1,
+                "x",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                10,
+                "w",
+                Type::Primitive(PrimitiveType::String),
+            )),
+        ]);
+
+        let action = tx.update_schema().union_by_name_with(union_schema);
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        // "w" should have been added with a fresh ID.
+        let w = new_schema.field_by_name("w").expect("w should exist");
+        assert_eq!(w.id, 4); // next after last_column_id=3
+        assert!(!w.required);
+        assert_eq!(*w.field_type, Type::Primitive(PrimitiveType::String));
+
+        // Original fields still present.
+        assert!(new_schema.field_by_name("x").is_some());
+        assert!(new_schema.field_by_name("y").is_some());
+        assert!(new_schema.field_by_name("z").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_union_by_name_widens_types() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Union schema has "x" as int (narrower than existing long).
+        // Since long is already wide enough, no update needed.
+        // Also has "y" as... hmm, we need a test where the union is wider.
+        // Let's use the type_tests table which has a float column.
+        let table = make_v2_table_for_type_tests();
+        let tx = Transaction::new(&table);
+
+        // Widen "score" from float to double.
+        let union_schema = build_schema(vec![
+            Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "score",
+                Type::Primitive(PrimitiveType::Double),
+            )),
+        ]);
+
+        let action = tx.update_schema().union_by_name_with(union_schema);
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let score = new_schema.field_by_name("score").unwrap();
+        assert_eq!(
+            *score.field_type,
+            Type::Primitive(PrimitiveType::Double),
+            "score should be widened to double"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_union_by_name_nested_struct() {
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // Union schema adds "email" to the "person" struct.
+        let union_schema = build_schema(vec![Arc::new(NestedField::optional(
+            100,
+            "person",
+            Type::Struct(StructType::new(vec![
+                Arc::new(NestedField::optional(
+                    101,
+                    "name",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::optional(
+                    102,
+                    "email",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])),
+        ))]);
+
+        let action = tx.update_schema().union_by_name_with(union_schema);
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        // "person.email" should have been added.
+        let email = new_schema
+            .field_by_name("person.email")
+            .expect("person.email should exist");
+        assert!(!email.required);
+        assert_eq!(*email.field_type, Type::Primitive(PrimitiveType::String));
+
+        // Original fields still present.
+        assert!(new_schema.field_by_name("person.name").is_some());
+        assert!(new_schema.field_by_name("person.age").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_union_by_name_makes_optional() {
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Union schema has "z" as optional (existing is required).
+        let union_schema = build_schema(vec![Arc::new(NestedField::optional(
+            3,
+            "z",
+            Type::Primitive(PrimitiveType::Long),
+        ))]);
+
+        let action = tx.update_schema().union_by_name_with(union_schema);
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let z = new_schema.field_by_name("z").unwrap();
+        assert!(!z.required, "z should now be optional");
+        assert_eq!(z.id, 3, "field ID should be preserved");
     }
 }
