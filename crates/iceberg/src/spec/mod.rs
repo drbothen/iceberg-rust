@@ -23,7 +23,7 @@ mod manifest;
 mod manifest_list;
 mod name_mapping;
 mod partition;
-mod schema;
+pub(crate) mod schema;
 mod snapshot;
 mod snapshot_summary;
 mod sort;

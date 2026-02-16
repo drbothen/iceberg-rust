@@ -207,8 +207,8 @@ mod tests {
 
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestStatus,
-        Operation, Struct, MAIN_BRANCH,
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH,
+        ManifestStatus, Operation, Struct,
     };
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::{ApplyTransactionAction, Transaction, TransactionAction};
@@ -272,9 +272,9 @@ mod tests {
         let file_c = make_data_file("test/c.parquet", 30, spec_id);
 
         let tx = Transaction::new(&table);
-        let action = tx
-            .fast_append()
-            .add_data_files(vec![file_a.clone(), file_b.clone(), file_c.clone()]);
+        let action =
+            tx.fast_append()
+                .add_data_files(vec![file_a.clone(), file_b.clone(), file_c.clone()]);
         let tx = action.apply(tx).unwrap();
         let table = tx.commit(&catalog).await.unwrap();
 
@@ -335,10 +335,7 @@ mod tests {
         let mut all_alive_paths = Vec::new();
 
         for manifest_entry in manifest_list.entries() {
-            let manifest = manifest_entry
-                .load_manifest(table.file_io())
-                .await
-                .unwrap();
+            let manifest = manifest_entry.load_manifest(table.file_io()).await.unwrap();
             for entry in manifest.entries() {
                 match entry.status() {
                     ManifestStatus::Added => added_paths.push(entry.file_path().to_string()),
@@ -354,20 +351,17 @@ mod tests {
         // The new merged file should be present as added
         assert!(
             added_paths.contains(&"test/d.parquet".to_string()),
-            "Merged file should be in added entries, got: {:?}",
-            added_paths
+            "Merged file should be in added entries, got: {added_paths:?}",
         );
 
         // The deleted manifest should contain entries marking files a and b as deleted
         assert!(
             deleted_paths.contains(&"test/a.parquet".to_string()),
-            "File A should be in deleted entries, got: {:?}",
-            deleted_paths
+            "File A should be in deleted entries, got: {deleted_paths:?}",
         );
         assert!(
             deleted_paths.contains(&"test/b.parquet".to_string()),
-            "File B should be in deleted entries, got: {:?}",
-            deleted_paths
+            "File B should be in deleted entries, got: {deleted_paths:?}",
         );
 
         // File C should still be alive (from the carried-forward manifest)
@@ -421,13 +415,10 @@ mod tests {
         assert_eq!(requirements[0], TableRequirement::UuidMatch {
             uuid: table.metadata().uuid()
         });
-        assert_eq!(
-            requirements[1],
-            TableRequirement::RefSnapshotIdMatch {
-                r#ref: MAIN_BRANCH.to_string(),
-                snapshot_id: table.metadata().current_snapshot_id()
-            }
-        );
+        assert_eq!(requirements[1], TableRequirement::RefSnapshotIdMatch {
+            r#ref: MAIN_BRANCH.to_string(),
+            snapshot_id: table.metadata().current_snapshot_id()
+        });
 
         // Verify the snapshot operation is Replace
         if let TableUpdate::AddSnapshot { snapshot } = &updates[0] {
@@ -449,9 +440,9 @@ mod tests {
         let file_c = make_data_file("test/c.parquet", 30, spec_id);
 
         let tx = Transaction::new(&table);
-        let action = tx
-            .fast_append()
-            .add_data_files(vec![file_a.clone(), file_b.clone(), file_c.clone()]);
+        let action =
+            tx.fast_append()
+                .add_data_files(vec![file_a.clone(), file_b.clone(), file_c.clone()]);
         let tx = action.apply(tx).unwrap();
         let table = tx.commit(&catalog).await.unwrap();
 
@@ -474,10 +465,7 @@ mod tests {
 
         let mut alive_files = Vec::new();
         for manifest_entry in manifest_list.entries() {
-            let manifest = manifest_entry
-                .load_manifest(table.file_io())
-                .await
-                .unwrap();
+            let manifest = manifest_entry.load_manifest(table.file_io()).await.unwrap();
             for entry in manifest.entries() {
                 if entry.is_alive() {
                     alive_files.push(entry.file_path().to_string());

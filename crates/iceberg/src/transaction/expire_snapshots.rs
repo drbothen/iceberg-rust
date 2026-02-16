@@ -104,10 +104,7 @@ impl TransactionAction for ExpireSnapshotsAction {
         }
 
         // Filter to IDs that actually exist in metadata
-        let existing_ids: HashSet<i64> = metadata
-            .snapshots()
-            .map(|s| s.snapshot_id())
-            .collect();
+        let existing_ids: HashSet<i64> = metadata.snapshots().map(|s| s.snapshot_id()).collect();
         candidates.retain(|id| existing_ids.contains(id));
 
         if candidates.is_empty() {
@@ -117,9 +114,7 @@ impl TransactionAction for ExpireSnapshotsAction {
         let snapshot_ids: Vec<i64> = candidates.into_iter().collect();
 
         Ok(ActionCommit::new(
-            vec![TableUpdate::RemoveSnapshots {
-                snapshot_ids,
-            }],
+            vec![TableUpdate::RemoveSnapshots { snapshot_ids }],
             vec![TableRequirement::UuidMatch {
                 uuid: metadata.uuid(),
             }],
@@ -218,8 +213,7 @@ pub async fn find_unreferenced_files(
         }
 
         // Truly alive = alive entries minus deleted entries in same snapshot
-        let truly_alive: HashSet<String> =
-            snap_alive.difference(&snap_deleted).cloned().collect();
+        let truly_alive: HashSet<String> = snap_alive.difference(&snap_deleted).cloned().collect();
 
         if is_expired {
             expired_data_files.extend(truly_alive);
@@ -249,14 +243,13 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
+    use super::{ExpireSnapshotsAction, find_unreferenced_files};
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, Struct,
     };
     use crate::transaction::tests::make_v3_minimal_table_in_catalog;
     use crate::transaction::{ApplyTransactionAction, Transaction, TransactionAction};
-
-    use super::{ExpireSnapshotsAction, find_unreferenced_files};
 
     fn make_data_file(path: &str, record_count: u64, partition_spec_id: i32) -> DataFile {
         DataFileBuilder::default()
@@ -281,7 +274,7 @@ mod tests {
         let mut table = table;
         let mut snapshot_ids = Vec::new();
         for i in 0..3 {
-            let file = make_data_file(&format!("test/{}.parquet", i), 10, spec_id);
+            let file = make_data_file(&format!("test/{i}.parquet"), 10, spec_id);
             let tx = Transaction::new(&table);
             let action = tx.fast_append().add_data_files(vec![file]);
             let tx = action.apply(tx).unwrap();
@@ -370,7 +363,7 @@ mod tests {
         // Fast append 4 times
         let mut table = table;
         for i in 0..4 {
-            let file = make_data_file(&format!("test/{}.parquet", i), 10, spec_id);
+            let file = make_data_file(&format!("test/{i}.parquet"), 10, spec_id);
             let tx = Transaction::new(&table);
             let action = tx.fast_append().add_data_files(vec![file]);
             let tx = action.apply(tx).unwrap();
@@ -455,10 +448,9 @@ mod tests {
         let table = tx.commit(&catalog).await.unwrap();
 
         // Find unreferenced files if we expire snap1 and snap2
-        let unreferenced =
-            find_unreferenced_files(&table, &[snap1_id, snap2_id])
-                .await
-                .unwrap();
+        let unreferenced = find_unreferenced_files(&table, &[snap1_id, snap2_id])
+            .await
+            .unwrap();
 
         // file_a and file_b should be unreferenced (only the expired snapshots reference them
         // as alive entries; the current snapshot has them as Deleted)

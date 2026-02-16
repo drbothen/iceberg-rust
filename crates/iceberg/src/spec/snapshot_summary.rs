@@ -1045,10 +1045,7 @@ mod tests {
             DELETED_DATA_FILES,
         );
         assert_eq!(
-            summary
-                .additional_properties
-                .get(TOTAL_DATA_FILES)
-                .unwrap(),
+            summary.additional_properties.get(TOTAL_DATA_FILES).unwrap(),
             "0"
         );
     }

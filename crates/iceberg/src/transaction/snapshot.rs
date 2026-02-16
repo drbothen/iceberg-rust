@@ -182,9 +182,7 @@ impl<'a> SnapshotProducer<'a> {
                 .load_manifest_list(self.table.file_io(), &self.table.metadata_ref())
                 .await?;
             for manifest_file in manifest_list.entries() {
-                let manifest = manifest_file
-                    .load_manifest(self.table.file_io())
-                    .await?;
+                let manifest = manifest_file.load_manifest(self.table.file_io()).await?;
                 for entry in manifest.entries() {
                     if entry.is_alive() && files_to_delete.contains(entry.file_path()) {
                         found_files.insert(entry.file_path().to_string());

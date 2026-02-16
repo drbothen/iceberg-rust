@@ -56,7 +56,9 @@ use crate::expr::{BoundPredicate, BoundReference};
 use crate::io::{FileIO, FileMetadata, FileRead};
 use crate::metadata_columns::{RESERVED_FIELD_ID_FILE, is_metadata_field};
 use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
-use crate::spec::{Datum, NameMapping, NestedField, PrimitiveType, Schema, Type};
+use crate::spec::{
+    Datum, NameMapping, NestedField, PrimitiveType, Schema, Type, is_type_promotion_allowed,
+};
 use crate::utils::available_parallelism;
 use crate::{Error, ErrorKind};
 
@@ -666,21 +668,15 @@ impl ArrowReader {
             projected_type: Option<&PrimitiveType>,
         ) -> bool {
             match (file_type, projected_type) {
-                (Some(lhs), Some(rhs)) if lhs == rhs => true,
-                (Some(PrimitiveType::Int), Some(PrimitiveType::Long)) => true,
-                (Some(PrimitiveType::Float), Some(PrimitiveType::Double)) => true,
-                (
-                    Some(PrimitiveType::Decimal {
-                        precision: file_precision,
-                        scale: file_scale,
-                    }),
-                    Some(PrimitiveType::Decimal {
-                        precision: requested_precision,
-                        scale: requested_scale,
-                    }),
-                ) if requested_precision >= file_precision && file_scale == requested_scale => true,
-                // Uuid will be store as Fixed(16) in parquet file, so the read back type will be Fixed(16).
-                (Some(PrimitiveType::Fixed(16)), Some(PrimitiveType::Uuid)) => true,
+                (Some(source), Some(target)) => {
+                    is_type_promotion_allowed(source, target)
+                        // Uuid will be stored as Fixed(16) in parquet file,
+                        // so the read back type will be Fixed(16).
+                        || matches!(
+                            (source, target),
+                            (PrimitiveType::Fixed(16), PrimitiveType::Uuid)
+                        )
+                }
                 _ => false,
             }
         }
