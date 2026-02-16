@@ -546,9 +546,14 @@ fn assign_fresh_ids_to_type(field_type: &Type, next_id: &mut i32) -> Type {
 fn resolve_parent_target<'a>(
     base_schema: &'a Schema,
     parent: &str,
+    case_sensitive: bool,
 ) -> Result<(i32, &'a StructType)> {
-    base_schema
-        .field_by_name(parent)
+    let parent_field = if case_sensitive {
+        base_schema.field_by_name(parent)
+    } else {
+        base_schema.field_by_name_case_insensitive(parent)
+    };
+    parent_field
         .ok_or_else(|| {
             Error::new(
                 ErrorKind::PreconditionFailed,
@@ -1019,30 +1024,74 @@ impl TransactionAction for UpdateSchemaAction {
         };
 
         // --- 1. Validate deletes ---
+        // Build parent-to-child map for transitive identifier field protection.
+        let id_by_field = crate::spec::schema::index::index_by_id(base_schema.as_struct())?;
+        let identifier_ids: HashSet<i32> = base_schema.identifier_field_ids().collect();
+
         let delete_ids = self
             .deletes
             .iter()
             .map(|name: &String| {
-                base_schema
-                    .field_by_name(name)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::PreconditionFailed,
-                            format!("Cannot delete missing column: {name}"),
-                        )
-                    })
-                    .and_then(|field| {
-                        match base_schema
-                            .identifier_field_ids()
-                            .find(|id| *id == field.id)
-                        {
-                            Some(_) => Err(Error::new(
-                                ErrorKind::PreconditionFailed,
-                                format!("Cannot delete identifier field: {name}"),
-                            )),
-                            None => Ok(field.id),
+                let field = self.resolve_field(base_schema, name)?;
+
+                // Direct identifier field check.
+                if identifier_ids.contains(&field.id) {
+                    return Err(Error::new(
+                        ErrorKind::PreconditionFailed,
+                        format!("Cannot delete identifier field: {name}"),
+                    ));
+                }
+
+                // Transitive check: deleting a struct that contains a nested
+                // identifier field must also be rejected (matches Java behavior).
+                fn contains_identifier_field(
+                    field_type: &Type,
+                    identifier_ids: &HashSet<i32>,
+                ) -> Option<i32> {
+                    match field_type {
+                        Type::Struct(s) => {
+                            for f in s.fields() {
+                                if identifier_ids.contains(&f.id) {
+                                    return Some(f.id);
+                                }
+                                if let Some(id) =
+                                    contains_identifier_field(&f.field_type, identifier_ids)
+                                {
+                                    return Some(id);
+                                }
+                            }
+                            None
                         }
-                    })
+                        Type::List(l) => {
+                            contains_identifier_field(&l.element_field.field_type, identifier_ids)
+                        }
+                        Type::Map(m) => contains_identifier_field(
+                            &m.value_field.field_type,
+                            identifier_ids,
+                        )
+                        .or_else(|| {
+                            contains_identifier_field(&m.key_field.field_type, identifier_ids)
+                        }),
+                        Type::Primitive(_) => None,
+                    }
+                }
+
+                if let Some(nested_id) =
+                    contains_identifier_field(&field.field_type, &identifier_ids)
+                {
+                    let nested_name = id_by_field
+                        .get(&nested_id)
+                        .map(|f| f.name.as_str())
+                        .unwrap_or("unknown");
+                    return Err(Error::new(
+                        ErrorKind::PreconditionFailed,
+                        format!(
+                            "Cannot delete column '{name}': it contains nested identifier field '{nested_name}'"
+                        ),
+                    ));
+                }
+
+                Ok(field.id)
             })
             .collect::<Result<HashSet<i32>>>()?;
 
@@ -1080,7 +1129,10 @@ impl TransactionAction for UpdateSchemaAction {
             }
 
             // Required columns without an initial default need allow_incompatible_changes.
-            if pending.field.required && pending.field.initial_default.is_none() {
+            if pending.field.required
+                && pending.field.initial_default.is_none()
+                && !self.allow_incompatible_changes
+            {
                 return Err(Error::new(
                     ErrorKind::PreconditionFailed,
                     format!(
@@ -1094,7 +1146,12 @@ impl TransactionAction for UpdateSchemaAction {
                 None => {
                     // Root-level: check name conflict against root-level fields.
                     // A field being renamed away does not count as a conflict.
-                    if let Some(existing) = base_schema.field_by_name(&pending.field.name)
+                    let existing = if self.case_sensitive {
+                        base_schema.field_by_name(&pending.field.name)
+                    } else {
+                        base_schema.field_by_name_case_insensitive(&pending.field.name)
+                    };
+                    if let Some(existing) = existing
                         && !delete_ids.contains(&existing.id)
                         && !renamed_field_ids.contains(&existing.id)
                     {
@@ -1111,18 +1168,25 @@ impl TransactionAction for UpdateSchemaAction {
                 Some(parent_path) => {
                     // Nested: resolve parent, check name conflict within parent struct.
                     let (parent_id, parent_struct) =
-                        resolve_parent_target(base_schema, parent_path)?;
+                        resolve_parent_target(base_schema, parent_path, self.case_sensitive)?;
 
+                    let name_matches = |f: &&NestedFieldRef| {
+                        if self.case_sensitive {
+                            f.name == pending.field.name
+                        } else {
+                            f.name.eq_ignore_ascii_case(&pending.field.name)
+                        }
+                    };
                     if parent_struct.fields().iter().any(|f| {
-                        f.name == pending.field.name
+                        name_matches(&f)
                             && !delete_ids.contains(&f.id)
                             && !renamed_field_ids.contains(&f.id)
                     }) {
                         return Err(Error::new(
                             ErrorKind::PreconditionFailed,
                             format!(
-                                "Cannot add column, name already exists in '{}': {}",
-                                parent_path, pending.field.name
+                                "Cannot add column, name already exists in '{parent_path}': {}",
+                                pending.field.name
                             ),
                         ));
                     }
@@ -1354,8 +1418,22 @@ impl TransactionAction for UpdateSchemaAction {
                     // Already optional — no-op.
                     continue;
                 }
-                // Cannot make an identifier field optional.
-                if base_schema.identifier_field_ids().any(|id| id == field.id) {
+                // Cannot make an identifier field optional, unless
+                // set_identifier_fields has been called and removed it from the set.
+                let is_identifier = if let Some(ref names) = self.identifier_field_names {
+                    // Check by name against the pending identifier set.
+                    names.iter().any(|n| {
+                        let resolved = if self.case_sensitive {
+                            base_schema.field_by_name(n)
+                        } else {
+                            base_schema.field_by_name_case_insensitive(n)
+                        };
+                        resolved.is_some_and(|f| f.id == field.id)
+                    })
+                } else {
+                    base_schema.identifier_field_ids().any(|id| id == field.id)
+                };
+                if is_identifier {
                     return Err(Error::new(
                         ErrorKind::PreconditionFailed,
                         format!("Cannot make identifier field optional: {}", pending.name),
@@ -1510,6 +1588,9 @@ impl TransactionAction for UpdateSchemaAction {
             // Build a temporary schema (without identifier fields) from the rebuilt
             // fields so we can use its name resolution (handles dotted paths, etc.).
             let temp_schema = Schema::builder().with_fields(new_fields.clone()).build()?;
+            let temp_parents = crate::spec::schema::index::index_parents(temp_schema.as_struct())?;
+            let temp_fields_by_id =
+                crate::spec::schema::index::index_by_id(temp_schema.as_struct())?;
 
             let mut ids = Vec::with_capacity(names.len());
             for name in names {
@@ -1553,6 +1634,23 @@ impl TransactionAction for UpdateSchemaAction {
                             ),
                         ));
                     }
+                }
+
+                // All ancestor struct fields must be required (matches Java/Python).
+                let mut current_id = field.id;
+                while let Some(&parent_id) = temp_parents.get(&current_id) {
+                    if let Some(parent_field) = temp_fields_by_id.get(&parent_id)
+                        && !parent_field.required
+                    {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!(
+                                "Cannot set identifier field '{name}': ancestor field '{}' is optional",
+                                parent_field.name
+                            ),
+                        ));
+                    }
+                    current_id = parent_id;
                 }
 
                 ids.push(field.id);
@@ -3326,5 +3424,225 @@ mod tests {
         let z = new_schema.field_by_name("z").unwrap();
         assert!(!z.required, "z should now be optional");
         assert_eq!(z.id, 3, "field ID should be preserved");
+    }
+
+    // =======================================================================
+    // Correctness fix tests (Java/Python parity)
+    // =======================================================================
+
+    #[tokio::test]
+    async fn test_add_required_column_allowed_with_incompatible_flag() {
+        // Bug fix: add_column with required + no default should succeed
+        // when allow_incompatible_changes is set (matches Java behavior).
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Use add_field directly to create a required field without initial_default.
+        let action = tx
+            .update_schema()
+            .allow_incompatible_changes()
+            .add_field(Arc::new(NestedField::required(
+                0,
+                "strict_col",
+                Type::Primitive(PrimitiveType::String),
+            )));
+
+        let mut action_commit = match Arc::new(action).commit(&table).await {
+            Ok(ac) => ac,
+            Err(e) => panic!(
+                "required column without default should be allowed with allow_incompatible_changes: {e}"
+            ),
+        };
+        let updates = action_commit.take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+        assert!(new_schema.field_by_name("strict_col").is_some());
+        assert!(new_schema.field_by_name("strict_col").unwrap().required);
+    }
+
+    #[tokio::test]
+    async fn test_add_required_column_rejected_without_incompatible_flag() {
+        // Verify that add_column with required + no default still fails
+        // without allow_incompatible_changes.
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        let action = tx.update_schema().add_field(Arc::new(NestedField::required(
+            0,
+            "strict_col",
+            Type::Primitive(PrimitiveType::String),
+        )));
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject required column without default"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(err.to_string().contains("Incompatible change"));
+    }
+
+    #[tokio::test]
+    async fn test_delete_struct_containing_identifier_field_fails() {
+        // Bug fix: deleting a struct that transitively contains an identifier
+        // field must be rejected (matches Java behavior).
+        //
+        // Build a table where "group" is a required struct containing
+        // "group.key" which is an identifier field.
+        let json = r#"{
+            "format-version": 2,
+            "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c9",
+            "location": "s3://bucket/test/location",
+            "last-sequence-number": 0,
+            "last-updated-ms": 1602638573590,
+            "last-column-id": 3,
+            "current-schema-id": 0,
+            "schemas": [
+                {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "identifier-field-ids": [2],
+                    "fields": [
+                        {"id": 1, "name": "group", "required": true, "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"id": 2, "name": "key", "required": true, "type": "string"}
+                            ]
+                        }},
+                        {"id": 3, "name": "value", "required": true, "type": "long"}
+                    ]
+                }
+            ],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 0,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": {}
+        }"#;
+
+        let metadata: TableMetadata =
+            serde_json::from_reader(BufReader::new(json.as_bytes())).unwrap();
+        let table = Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["test", "table"]).unwrap())
+            .file_io(crate::io::FileIOBuilder::new("memory").build().unwrap())
+            .metadata_location("s3://bucket/test/location/metadata/v1.metadata.json".to_string())
+            .build()
+            .unwrap();
+
+        let tx = Transaction::new(&table);
+        let action = tx.update_schema().delete_column("group");
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject deleting struct containing identifier field"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(
+            err.to_string().contains("nested identifier field"),
+            "error should mention nested identifier field, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_make_optional_after_removing_from_identifiers() {
+        // Bug fix: if set_identifier_fields removes a field from identifiers
+        // in the same update, make_column_optional should succeed.
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Base schema has identifier_field_ids: [1, 2] (x, y).
+        // Remove y from identifiers, then make it optional.
+        let action = tx
+            .update_schema()
+            .set_identifier_fields(vec!["x".to_string()])
+            .make_column_optional("y");
+
+        let result = Arc::new(action).commit(&table).await;
+        assert!(
+            result.is_ok(),
+            "make_optional should succeed after removing from identifiers"
+        );
+
+        let mut action_commit = result.unwrap();
+        let updates = action_commit.take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        let y = new_schema.field_by_name("y").unwrap();
+        assert!(!y.required, "y should now be optional");
+    }
+
+    #[tokio::test]
+    async fn test_set_identifier_fields_optional_ancestor_fails() {
+        // Bug fix: setting an identifier field whose ancestor struct is
+        // optional must be rejected (matches Java/Python behavior).
+        let table = make_v2_table_with_nested();
+        let tx = Transaction::new(&table);
+
+        // "person" is optional, "person.age" is required.
+        // Setting "person.age" as identifier should fail because "person" is optional.
+        let action = tx
+            .update_schema()
+            .set_identifier_fields(vec!["person.age".to_string()]);
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should reject identifier field with optional ancestor"),
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(
+            err.to_string().contains("ancestor field") && err.to_string().contains("is optional"),
+            "error should mention optional ancestor, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_case_insensitive_delete() {
+        // Case sensitivity fix: delete_column should respect case_sensitive flag.
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Delete "Z" (uppercase) with case_insensitive mode.
+        let action = tx.update_schema().case_sensitive(false).delete_column("Z");
+
+        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let updates = action_commit.take_updates();
+
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert!(
+            new_schema.field_by_name("z").is_none(),
+            "z should be deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_case_insensitive_add_conflict_detection() {
+        // Case sensitivity fix: name conflict checks should respect case_sensitive flag.
+        let table = make_v2_table();
+        let tx = Transaction::new(&table);
+
+        // Try to add "X" (uppercase) with case_insensitive mode — should conflict with "x".
+        let action = tx
+            .update_schema()
+            .case_sensitive(false)
+            .add_column("X", Type::Primitive(PrimitiveType::String));
+
+        let err = match Arc::new(action).commit(&table).await {
+            Err(e) => e,
+            Ok(_) => panic!("should detect case-insensitive name conflict"),
+        };
+        assert!(
+            err.to_string().contains("name already exists"),
+            "should detect case-insensitive conflict, got: {err}"
+        );
     }
 }
